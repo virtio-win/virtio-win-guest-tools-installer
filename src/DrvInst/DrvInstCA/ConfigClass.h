@@ -28,6 +28,8 @@
  */
 #pragma once
 
+#include <map>
+
 #include "ConfigFile.h"
 #include "ManagementClass.h"
 
@@ -59,6 +61,7 @@ const PCWSTR DNSWINSRES = _TEXT("DNSEnabledForWINSResolution");
 const PCWSTR DNSSRCHORD = _TEXT("DNSServerSearchOrder");
 const PCWSTR INDX = _TEXT("Index");
 const PCWSTR SRVSNAME = _TEXT("ServiceName");
+const PCWSTR IFINDEX = _TEXT("InterfaceIndex");
 
 const PCWSTR NETKVM = _TEXT("netkvm");
 
@@ -69,6 +72,23 @@ const PCWSTR ENDNS_METHOD = _TEXT("EnableDNS");
 const PCWSTR SETGW_METHOD = _TEXT("SetGateways");
 
 const PCWSTR SETDNSSRCORD_METHOD = _TEXT("SetDNSServerSearchOrder");
+
+const PCWSTR ROUTE = _TEXT("Route");
+
+const PCWSTR NETROUTE_CLASS = _TEXT("MSFT_NetRoute");
+const PCWSTR NETROUTE_NAMESPACE = _TEXT("ROOT\\StandardCimv2");
+const PCWSTR DSTPREFIX = _TEXT("DestinationPrefix");
+const PCWSTR NEXTHOP = _TEXT("NextHop");
+const PCWSTR ROUTEMETRIC = _TEXT("RouteMetric");
+const PCWSTR ROUTEPROTO = _TEXT("Protocol");
+const PCWSTR CREATE_ROUTE_METHOD = _TEXT("Create");
+
+// Routes added by 'route add -p', netsh or New-NetRoute report
+// MSFT_NetRoute.Protocol == NetMgmt (3). The value is also passed
+// explicitly to MSFT_NetRoute.Create on restore, so that the restored
+// routes are reported as NetMgmt and picked up again by the next
+// upgrade.
+const int ROUTE_PROTO_NETMGMT = 3;
 
 
 class Config
@@ -85,11 +105,21 @@ protected:
     std::wstring name;
 };
 
+struct RouteConfig
+{
+    std::wstring dst_prefix;
+    std::wstring next_hop;
+    unsigned int metric = 0;
+    bool restored = false;
+};
+
 class ConfigWrite : public Config
 {
 public:
     ConfigWrite(const PCWSTR filename) : Config(filename) { ; }
     bool Run();
+private:
+    bool CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& routes);
 };
 
 struct AdapterConfig
@@ -102,6 +132,7 @@ struct AdapterConfig
     std::vector<std::wstring> ipv6_def_gw;
     std::vector<std::wstring> dns_dom_suff_srch_ord;
     std::vector<std::wstring> dns_serv_srch_ord;
+    std::vector<RouteConfig> routes;
 
     std::wstring mac_addr;
     std::wstring descr;
@@ -133,10 +164,12 @@ protected:
     std::vector<std::wstring> SplitStringAsVector(std::wstring& line, const PCWSTR delim, SplitType type = SplitType::None);
     bool ProcessInteger(std::vector<std::wstring>& vector);
     bool ProcessString(std::vector<std::wstring>& vector);
+    bool ProcessRoute(std::vector<std::wstring>& vector);
     bool ProcessBoolean(std::vector<std::wstring>& vector);
     bool ProcessArrayOfStrings(std::vector<std::wstring>& vector);
     bool ProcessParametesAsVector(std::vector<std::wstring>& vector);
     bool ApplyAdapterConfig(AdapterConfig const& cfg);
+    bool RestoreRoutes(AdapterConfig& cfg, int ifIndex);
 private:
     bool EnableStatic(AdapterConfig const& cfg, bool ipv4 = true);
     bool SetDNSServer(AdapterConfig const& cfg);

@@ -34,9 +34,11 @@ const PCWSTR RETVAL = _TEXT("ReturnValue");
 class ManagementClass
 {
 public:
-    ManagementClass(std::wstring const& adr);
+    ManagementClass(std::wstring const& adr,
+        std::wstring const& ns = std::wstring(L"ROOT\\CIMV2"));
     ~ManagementClass();
 
+    bool Connect();
     bool GetInstances();
     bool MoveNext();
     std::wstring GetStringProperty(std::wstring const& propName);
@@ -51,6 +53,7 @@ public:
 
 protected:
     std::wstring m_wmiClass;
+    std::wstring m_wmiNamespace;
     CComPtr<IWbemLocator> m_pLoc;
     CComPtr<IEnumWbemClassObject> m_pEnumerator;
     CComPtr<IWbemServices> m_pSvc;

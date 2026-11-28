@@ -31,9 +31,11 @@
 
 bool ManagementClass::m_bSecurity = false;
 
-ManagementClass::ManagementClass(std::wstring const& adr)
+ManagementClass::ManagementClass(std::wstring const& adr,
+    std::wstring const& ns)
 {
     m_wmiClass = adr;
+    m_wmiNamespace = ns;
     m_pLoc = nullptr;
     m_pEnumerator = nullptr;
     m_pclsObj = nullptr;
@@ -44,7 +46,7 @@ ManagementClass::~ManagementClass()
 
 }
 
-bool ManagementClass::GetInstances()
+bool ManagementClass::Connect()
 {
     HRESULT hr;
 
@@ -89,7 +91,7 @@ bool ManagementClass::GetInstances()
     }
 
     hr = m_pLoc->ConnectServer(
-        _bstr_t(L"ROOT\\CIMV2"),
+        _bstr_t(m_wmiNamespace.c_str()),
         NULL,
         NULL,
         NULL,
@@ -119,6 +121,18 @@ bool ManagementClass::GetInstances()
     if (FAILED(hr))
     {
         LogReport(hr, L"CoSetProxyBlanket failed");
+        return false;
+    }
+
+    return true;
+}
+
+bool ManagementClass::GetInstances()
+{
+    HRESULT hr;
+
+    if (!Connect())
+    {
         return false;
     }
 
@@ -266,7 +280,7 @@ int ManagementClass::GetIntProperty(std::wstring const& propName)
         hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
         if (SUCCEEDED(hr) && (var_val.vt == VT_I4))
         {
-            return var_val.iVal;;
+            return var_val.lVal;
         }
     }
     LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
@@ -346,7 +360,18 @@ bool ManagementClass::Put(CComPtr<IWbemClassObject> pInInstClass, std::wstring c
 
 bool ManagementClass::ExecMethod(CComPtr<IWbemClassObject> pInInstClass, std::wstring const& methodName, int* ret, bool adapter)
 {
-    if (m_pclsObj != NULL)
+    if (m_pSvc == NULL)
+    {
+        LogReport(S_OK, L"%ws m_pSvc = NULL", WFUNCTION);
+        return false;
+    }
+
+    if (adapter && (m_pclsObj == NULL))
+    {
+        LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
+        return false;
+    }
+
     {
         HRESULT hr;
         CComPtr<IWbemClassObject> pOutParams = nullptr;
