@@ -154,6 +154,11 @@ class ConfigRead : public Config
 public:
     ConfigRead(const PCWSTR filename);
     bool Run();
+    size_t RestoredCount() const { return m_restored_count; }
+    size_t AdapterCount() const { return m_adapters_count; }
+    size_t RoutesTotalCount() const { return m_routes_total; }
+    size_t RoutesRestoredCount() const { return m_routes_restored; }
+    const std::wstring& FailedRoutes() const { return m_failed_routes; }
 protected:
     enum SplitType
     {
@@ -180,4 +185,9 @@ private:
 protected:
     AdapterConfig cur;
     std::vector<AdapterConfig> adapters;
+    size_t m_restored_count = 0;
+    size_t m_adapters_count = 0;
+    size_t m_routes_total = 0;
+    size_t m_routes_restored = 0;
+    std::wstring m_failed_routes;
 };

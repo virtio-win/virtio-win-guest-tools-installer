@@ -369,7 +369,10 @@ HRESULT Save(const PCWSTR filename)
         LogReport(S_OK, L"cfg Init failed");
         return E_FAIL;
     }
-    cfg->Run();
+    if (!cfg->Run())
+    {
+        LogReport(S_OK, L"%ws configuration capture failed", WFUNCTION);
+    }
     delete cfg;
     return S_OK;
 }
@@ -379,9 +382,32 @@ HRESULT Restore(const PCWSTR filename)
     ConfigRead* cfg = new ConfigRead(filename);
     if (!cfg->Init(true)) {
         delete cfg;
-        return E_FAIL;
+        return S_OK;  // best effort — missing file is not an error
     }
-    cfg->Run();
+    if (cfg->Run())
+    {
+        if (cfg->RestoredCount() == cfg->AdapterCount() &&
+            cfg->RoutesRestoredCount() == cfg->RoutesTotalCount())
+        {
+            LogReport(S_OK, L"%ws restored the settings from %ws "
+                     L"(%d of %d adapter(s))", WFUNCTION, filename,
+                     (int)cfg->RestoredCount(), (int)cfg->AdapterCount());
+        }
+        else
+        {
+            LogReport(S_OK, L"%ws partially restored the settings from %ws "
+                     L"(%d of %d adapter(s), %d of %d route(s), "
+                     L"routes not restored: %ws)",
+                     WFUNCTION, filename,
+                     (int)cfg->RestoredCount(), (int)cfg->AdapterCount(),
+                     (int)cfg->RoutesRestoredCount(), (int)cfg->RoutesTotalCount(),
+                     cfg->FailedRoutes().c_str());
+        }
+    }
+    else
+    {
+        LogReport(S_OK, L"%ws cannot use %ws", WFUNCTION, filename);
+    }
     delete cfg;
     return S_OK;
 }

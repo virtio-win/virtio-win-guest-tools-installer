@@ -44,10 +44,11 @@ ConfigFile::~ConfigFile()
 bool ConfigFile::Open(bool read)
 {
     readMode = read;
-    if (_wfopen_s(&fileHandle, fileName.c_str(), readMode ? L"r" : L"w") < 0)
+    // _wfopen_s returns 0 on success and a nonzero errno on failure
+    errno_t err = _wfopen_s(&fileHandle, fileName.c_str(), readMode ? L"r" : L"w");
+    if (err != 0)
     {
-        DWORD Err = GetLastError();
-        LogReport(S_OK, L"_wfopen failed err = %d :  %s", Err, GetErrorString(Err));
+        LogReport(S_OK, L"_wfopen_s failed with errno %d", err);
         return false;
     }
     return true;
@@ -74,7 +75,21 @@ bool ConfigFile::ReadLine(std::wstring& line)
     {
         line.resize(1024);
         if (fgetws(const_cast<wchar_t*>(line.data()), (int)line.size(), fileHandle) != NULL) {
-            line.erase(line.begin() + line.rfind(_TEXT("\r")), line.end());
+            // fgetws null-terminates inside the buffer: cut the string
+            // at the terminator, then strip any trailing CR/LF. The file
+            // is opened in text mode, so a CRLF pair on disk is read as
+            // a single LF, while files written by WriteLine carry
+            // CR CR LF on disk (the CR LF of the format string plus the
+            // text-mode translation). Stripping from an unconditional
+            // rfind for CR walked off the end of the string (npos) for
+            // files with plain CRLF or LF endings, crashing the custom
+            // action on externally rewritten configuration files.
+            line.resize(wcslen(line.c_str()));
+            while (!line.empty() &&
+                   ((line.back() == L'\r') || (line.back() == L'\n')))
+            {
+                line.pop_back();
+            }
             return true;
         }
     }

@@ -39,6 +39,7 @@ ManagementClass::ManagementClass(std::wstring const& adr,
     m_pLoc = nullptr;
     m_pEnumerator = nullptr;
     m_pclsObj = nullptr;
+    m_bEnumFailed = false;
 }
 
 ManagementClass::~ManagementClass()
@@ -54,6 +55,7 @@ bool ManagementClass::Connect()
     m_pEnumerator.Release();
     m_pSvc.Release();
     m_pLoc.Release();
+    m_bEnumFailed = false;
 
     if (m_bSecurity == false)
     {
@@ -169,20 +171,30 @@ bool ManagementClass::MoveNext()
         CComPtr<IWbemClassObject> pclsObj = nullptr;
         ULONG uReturn = 0;
         HRESULT hr = m_pEnumerator->Next(WBEM_INFINITE, 1, &pclsObj, &uReturn);
+        if (FAILED(hr))
+        {
+            // A failure from Next must be distinguishable from the
+            // normal end of the enumeration (WBEM_S_FALSE with no
+            // objects returned): a partial enumeration must not be
+            // mistaken for a completed one by the callers
+            m_bEnumFailed = true;
+            LogReport(hr, L"Next failed");
+            return false;
+        }
         if (uReturn <= 0)
         {
             return false;
         }
-        if (SUCCEEDED(hr))
-        {
-            m_pclsObj = pclsObj;
-            return true;
-        }
-        LogReport(hr, L"Next failed");
-        return false;
+        m_pclsObj = pclsObj;
+        return true;
     }
     LogReport(S_OK, L"%ws m_pEnumerator = NULL", WFUNCTION);
     return false;
+}
+
+bool ManagementClass::IsEnumFailed()
+{
+    return m_bEnumFailed;
 }
 
 std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)

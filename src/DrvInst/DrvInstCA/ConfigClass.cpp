@@ -41,6 +41,12 @@ static const DWORD RESTORE_RETRY_DELAY_MS = 3000;
 static const int ROUTE_RESTORE_ATTEMPTS = 5;
 static const DWORD ROUTE_RETRY_DELAY_MS = 1000;
 
+// A failed route collection is retried in place, like a failed route
+// creation: a transient failure must not silently drop routes from
+// the capture
+static const int ROUTE_COLLECT_ATTEMPTS = 3;
+static const DWORD ROUTE_COLLECT_RETRY_DELAY_MS = 1000;
+
 Config::Config(const PCWSTR filename)
 {
     nac = nullptr;
@@ -93,13 +99,36 @@ bool ConfigWrite::Run()
 {
     // Static routes are not part of Win32_NetworkAdapterConfiguration,
     // so collect them separately, keyed by the interface index, to be
-    // able to attach them to the owning adapter below.
+    // able to attach them to the owning adapter below. A failed
+    // collection is retried in place (each attempt uses a fresh map,
+    // CollectStaticRoutes accumulates into it): a transient failure
+    // must not silently drop routes, and a persistent one keeps the
+    // partial collection of the last attempt instead of losing it.
     std::map<int, std::vector<RouteConfig> > routes;
 
-    if (!CollectStaticRoutes(routes))
+    for (int attempt = 1; attempt <= ROUTE_COLLECT_ATTEMPTS; attempt++)
     {
-        LogReport(S_OK, L"Failed to collect static routes, "
-                 L"the network settings will be saved without them");
+        std::map<int, std::vector<RouteConfig> > collected;
+
+        if (CollectStaticRoutes(collected))
+        {
+            routes.swap(collected);
+            break;
+        }
+
+        LogReport(S_OK, L"Failed to collect static routes (attempt %d of %d)",
+                 attempt, ROUTE_COLLECT_ATTEMPTS);
+
+        if (attempt == ROUTE_COLLECT_ATTEMPTS)
+        {
+            routes.swap(collected);
+            LogReport(S_OK, L"Saving the network settings with a possibly "
+                     L"incomplete route collection");
+        }
+        else
+        {
+            Sleep(ROUTE_COLLECT_RETRY_DELAY_MS);
+        }
     }
 
     if (nac->GetInstances())
@@ -162,9 +191,22 @@ bool ConfigWrite::Run()
                 cf->WriteLine(STRING_FORMAT, SRVSNAME, VT_BSTR, srvname.c_str());
             }
         }
+
+        // WriteLine failures are not propagated, so verify the stream
+        // before declaring success: a write or flush error (e.g. a
+        // full disk) must fail the capture so that Save retries it
+        // instead of trusting a truncated file
+        if (fflush(cf->GetHandle()) != 0 || ferror(cf->GetHandle()))
+        {
+            LogReport(S_OK, L"Failed to write the configuration file");
+            return false;
+        }
+
+        return true;
     }
 
-    return true;
+    LogReport(S_OK, L"Cannot enumerate %ws instances", CLASS_NAME);
+    return false;
 }
 
 bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& routes)
@@ -204,6 +246,13 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
         ++total;
         LogReport(S_OK, L"Found a static route %ws via %ws (metric %d) on interface %d",
                  rc.dst_prefix.c_str(), rc.next_hop.c_str(), rc.metric, ifindex);
+    }
+
+    if (netroute.IsEnumFailed())
+    {
+        LogReport(S_OK, L"Enumeration of %ws instances failed after a "
+                 L"partial collection", NETROUTE_CLASS);
+        return false;
     }
 
     LogReport(S_OK, L"Collected %d static route(s)", total);
@@ -655,90 +704,94 @@ bool ConfigRead::RestoreRoutes(AdapterConfig& cfg, int ifIndex)
         return true;
     }
 
-    ManagementClass netroute(NETROUTE_CLASS, NETROUTE_NAMESPACE);
-
-    if (!netroute.Connect())
-    {
-        LogReport(S_OK, L"Cannot connect to %ws", NETROUTE_NAMESPACE);
-        return false;
-    }
-
-    CComPtr<IWbemClassObject> pInInstClass = nullptr;
-
-    if (!netroute.GetMethod(CREATE_ROUTE_METHOD, pInInstClass))
-    {
-        LogReport(S_OK, L"Cannot get the %ws method of %ws",
-                 CREATE_ROUTE_METHOD, NETROUTE_CLASS);
-        return false;
-    }
-
-    // PolicyStore is deliberately not passed: per the NetTCPIP
-    // documentation, a route created without it is written to both
-    // the active and the persistent store, surviving reboots just
-    // like 'route add -p' does.
-
+    // The WMI connection, the method lookup and the route creation
+    // are retried together: a transient failure of any of them must
+    // not lose the routes, while routes already created successfully
+    // are never re-created (per-route restored flags)
     for (int attempt = 1; attempt <= ROUTE_RESTORE_ATTEMPTS; attempt++)
     {
-        bool bAll = true;
+        ManagementClass netroute(NETROUTE_CLASS, NETROUTE_NAMESPACE);
+        CComPtr<IWbemClassObject> pInInstClass = nullptr;
 
-        for (size_t i = 0; i < cfg.routes.size(); i++)
+        if (!netroute.Connect())
         {
-            RouteConfig& rc = cfg.routes[i];
+            LogReport(S_OK, L"Cannot connect to %ws (attempt %d of %d)",
+                     NETROUTE_NAMESPACE, attempt, ROUTE_RESTORE_ATTEMPTS);
+        }
+        else if (!netroute.GetMethod(CREATE_ROUTE_METHOD, pInInstClass))
+        {
+            LogReport(S_OK, L"Cannot get the %ws method of %ws (attempt %d of %d)",
+                     CREATE_ROUTE_METHOD, NETROUTE_CLASS,
+                     attempt, ROUTE_RESTORE_ATTEMPTS);
+        }
+        else
+        {
+            // PolicyStore is deliberately not passed: per the NetTCPIP
+            // documentation, a route created without it is written to both
+            // the active and the persistent store, surviving reboots just
+            // like 'route add -p' does.
 
-            if (rc.restored)
+            bool bAll = true;
+
+            for (size_t i = 0; i < cfg.routes.size(); i++)
             {
-                continue;
-            }
+                RouteConfig& rc = cfg.routes[i];
 
-            std::wstring next_hop = rc.next_hop;
-            if (next_hop.empty())
-            {
-                // An empty next hop designates an on-link route; IPv6
-                // prefixes always contain a colon, IPv4 ones never do
-                next_hop = (rc.dst_prefix.find(L':') != std::wstring::npos) ?
-                    L"::" : L"0.0.0.0";
-            }
-
-            CComVariant var_prefix(rc.dst_prefix.c_str());
-            CComVariant var_nexthop(next_hop.c_str());
-            CComVariant var_ifindex((int)ifIndex);
-            CComVariant var_metric((int)rc.metric);
-            CComVariant var_protocol(ROUTE_PROTO_NETMGMT);
-            int ret = -1;
-
-            if (netroute.Put(pInInstClass, DSTPREFIX, &var_prefix) &&
-                netroute.Put(pInInstClass, NEXTHOP, &var_nexthop) &&
-                netroute.Put(pInInstClass, IFINDEX, &var_ifindex) &&
-                netroute.Put(pInInstClass, ROUTEMETRIC, &var_metric) &&
-                netroute.Put(pInInstClass, ROUTEPROTO, &var_protocol) &&
-                netroute.ExecMethod(pInInstClass, CREATE_ROUTE_METHOD, &ret, false))
-            {
-                if (ret == 0)
+                if (rc.restored)
                 {
-                    rc.restored = true;
-                    LogReport(S_OK, L"Restored the route %ws via %ws on interface %d",
-                             rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex);
+                    continue;
+                }
+
+                std::wstring next_hop = rc.next_hop;
+                if (next_hop.empty())
+                {
+                    // An empty next hop designates an on-link route; IPv6
+                    // prefixes always contain a colon, IPv4 ones never do
+                    next_hop = (rc.dst_prefix.find(L':') != std::wstring::npos) ?
+                        L"::" : L"0.0.0.0";
+                }
+
+                CComVariant var_prefix(rc.dst_prefix.c_str());
+                CComVariant var_nexthop(next_hop.c_str());
+                CComVariant var_ifindex((int)ifIndex);
+                CComVariant var_metric((int)rc.metric);
+                CComVariant var_protocol(ROUTE_PROTO_NETMGMT);
+                int ret = -1;
+
+                if (netroute.Put(pInInstClass, DSTPREFIX, &var_prefix) &&
+                    netroute.Put(pInInstClass, NEXTHOP, &var_nexthop) &&
+                    netroute.Put(pInInstClass, IFINDEX, &var_ifindex) &&
+                    netroute.Put(pInInstClass, ROUTEMETRIC, &var_metric) &&
+                    netroute.Put(pInInstClass, ROUTEPROTO, &var_protocol) &&
+                    netroute.ExecMethod(pInInstClass, CREATE_ROUTE_METHOD, &ret, false))
+                {
+                    if (ret == 0)
+                    {
+                        rc.restored = true;
+                        LogReport(S_OK, L"Restored the route %ws via %ws on interface %d",
+                                 rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex);
+                    }
+                    else
+                    {
+                        LogReport(S_OK, L"%ws failed for the route %ws via %ws on interface %d with error %d (attempt %d of %d)",
+                                 CREATE_ROUTE_METHOD, rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex, ret,
+                                 attempt, ROUTE_RESTORE_ATTEMPTS);
+                        bAll = false;
+                    }
                 }
                 else
                 {
-                    LogReport(S_OK, L"%ws failed for the route %ws via %ws on interface %d with error %d (attempt %d of %d)",
-                             CREATE_ROUTE_METHOD, rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex, ret,
+                    LogReport(S_OK, L"Failed to restore the route %ws via %ws on interface %d (attempt %d of %d)",
+                             rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex,
                              attempt, ROUTE_RESTORE_ATTEMPTS);
                     bAll = false;
                 }
             }
-            else
-            {
-                LogReport(S_OK, L"Failed to restore the route %ws via %ws on interface %d (attempt %d of %d)",
-                         rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex,
-                         attempt, ROUTE_RESTORE_ATTEMPTS);
-                bAll = false;
-            }
-        }
 
-        if (bAll)
-        {
-            return true;
+            if (bAll)
+            {
+                return true;
+            }
         }
 
         if (attempt < ROUTE_RESTORE_ATTEMPTS)
@@ -829,6 +882,23 @@ bool ConfigRead::Run()
                         // a short delay between attempts, and reports
                         // the failed ones per route
                         RestoreRoutes(adapters[i], ifindex);
+
+                        for (size_t r = 0; r < adapters[i].routes.size(); r++)
+                        {
+                            m_routes_total++;
+                            if (adapters[i].routes[r].restored)
+                            {
+                                m_routes_restored++;
+                            }
+                            else
+                            {
+                                if (!m_failed_routes.empty())
+                                {
+                                    m_failed_routes += L", ";
+                                }
+                                m_failed_routes += adapters[i].routes[r].dst_prefix;
+                            }
+                        }
                         restored.insert(i);
                     }
                     break;
@@ -848,6 +918,27 @@ bool ConfigRead::Run()
                      RESTORE_MAX_RETRIES);
         }
     }
+
+    // Count routes on adapters that were never matched: their routes
+    // are just as lost, and the summary must reflect them
+    for (size_t i = 0; i < adapters.size(); i++)
+    {
+        if (!restored.count(i))
+        {
+            for (size_t r = 0; r < adapters[i].routes.size(); r++)
+            {
+                m_routes_total++;
+                if (!m_failed_routes.empty())
+                {
+                    m_failed_routes += L", ";
+                }
+                m_failed_routes += adapters[i].routes[r].dst_prefix;
+            }
+        }
+    }
+
+    m_adapters_count = adapters.size();
+    m_restored_count = restored.size();
 
     return true;
 }

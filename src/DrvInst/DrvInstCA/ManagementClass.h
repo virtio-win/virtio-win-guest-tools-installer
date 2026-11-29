@@ -41,6 +41,7 @@ public:
     bool Connect();
     bool GetInstances();
     bool MoveNext();
+    bool IsEnumFailed();
     std::wstring GetStringProperty(std::wstring const& propName);
     bool GetBoolProperty(std::wstring const& propName);
     int GetIntProperty(std::wstring const& propName);
@@ -58,6 +59,7 @@ protected:
     CComPtr<IEnumWbemClassObject> m_pEnumerator;
     CComPtr<IWbemServices> m_pSvc;
     CComPtr<IWbemClassObject> m_pclsObj;
+    bool m_bEnumFailed;
     static bool m_bSecurity;
 };
 
