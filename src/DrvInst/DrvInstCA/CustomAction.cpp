@@ -36,6 +36,13 @@ L"SELECT `DriverInstallTable`.`Component`, `DriverInstallTable`.`FileName`, `Dri
 enum eInstallDriverQuery { feqComponent = 1, feqFileName, feqDirectory, feqFlags, feqSequence };
 const UINT COST_DRIVER_EXCEPTION = 200000;
 
+// The pre-upgrade capture is retried a bounded number of times: it is
+// the only backup available when upgrading from a build whose save
+// side cannot preserve routes yet, so a single transient WMI failure
+// during the capture would otherwise lose the routes for this upgrade
+static const int CAPTURE_ATTEMPTS = 3;
+static const DWORD CAPTURE_RETRY_DELAY_MS = 1000;
+
 
 static HRESULT Save(const PCWSTR filename);
 static HRESULT Restore(const PCWSTR filename);
@@ -90,6 +97,94 @@ UINT __stdcall RestoreSettings(
 
 LExit:
     ReleaseStr(pszCustomActionData);
+    er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
+    return WcaFinalize(er);
+}
+
+UINT __stdcall GenerateUpgradeId(
+    MSIHANDLE hInstall
+    )
+{
+    HRESULT hr = S_OK;
+    UINT er = ERROR_SUCCESS;
+
+    hr = WcaInitialize(hInstall, "GenerateUpgradeId");
+    ExitOnFailure(hr, "Failed to initialize");
+
+    WcaLog(LOGMSG_STANDARD, "GenerateUpgradeId Initialized.");
+
+    GUID guid;
+    hr = ::CoCreateGuid(&guid);
+    ExitOnFailure(hr, "Failed to generate an upgrade id");
+
+    wchar_t buf[64] = { '\0' };
+    swprintf_s(buf, 64,
+        L"{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+        guid.Data1, guid.Data2, guid.Data3,
+        guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3],
+        guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
+
+    er = ::MsiSetPropertyW(hInstall, L"VIO_UPGRADE_ID", buf);
+    if (er != ERROR_SUCCESS)
+    {
+        hr = HRESULT_FROM_WIN32(er);
+        ExitOnFailure1(hr, "Failed to set VIO_UPGRADE_ID, error %u", er);
+    }
+    WcaLog(LOGMSG_STANDARD, "Upgrade id = '%ls'.", buf);
+
+LExit:
+    er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
+    return WcaFinalize(er);
+}
+
+UINT __stdcall BackupConfig(
+    MSIHANDLE hInstall
+    )
+{
+    HRESULT hr = S_OK;
+    UINT er = ERROR_SUCCESS;
+    LPWSTR pszUpgradeId = NULL;
+    LPWSTR pszInstallDir = NULL;
+    LPWSTR pszFileName = NULL;
+
+    hr = WcaInitialize(hInstall, "BackupConfig");
+    ExitOnFailure(hr, "Failed to initialize");
+
+    WcaLog(LOGMSG_STANDARD, "BackupConfig Initialized.");
+
+    // This action runs IMMEDIATELY (during execute script generation),
+    // before RemoveExistingProducts removes the old product's devices.
+    // CustomActionData is only delivered to deferred executions, so
+    // read the parameters from the properties directly. The backup
+    // itself is best effort and must not fail the installation.
+    hr = WcaGetProperty(L"VIO_UPGRADE_ID", &pszUpgradeId);
+    ExitOnFailure(hr, "Failed to get VIO_UPGRADE_ID");
+
+    hr = WcaGetProperty(L"INSTALLERDIR", &pszInstallDir);
+    ExitOnFailure(hr, "Failed to get INSTALLERDIR");
+
+    hr = WcaGetProperty(L"VIOPRECONFFILENAME", &pszFileName);
+    ExitOnFailure(hr, "Failed to get VIOPRECONFFILENAME");
+
+    if (pszInstallDir && *pszInstallDir && pszFileName && *pszFileName)
+    {
+        std::wstring caData = (pszUpgradeId ? pszUpgradeId : L"");
+        caData += L'|';
+        caData += pszInstallDir;
+        caData += pszFileName;
+
+        hr = Save(caData.c_str());
+        ExitOnFailure(hr, "Backup failed");
+    }
+    else
+    {
+        WcaLog(LOGMSG_STANDARD, "Empty backup path, skipping the backup.");
+    }
+
+LExit:
+    ReleaseStr(pszUpgradeId);
+    ReleaseStr(pszInstallDir);
+    ReleaseStr(pszFileName);
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
     return WcaFinalize(er);
 }
@@ -360,77 +455,162 @@ extern "C" BOOL WINAPI DllMain(
     return TRUE;
 }
 
-HRESULT Save(const PCWSTR filename)
+HRESULT Save(const PCWSTR caData)
 {
-    LogReport(S_OK, L"%ws filename = %ws", WFUNCTION, filename);
-    ConfigWrite* cfg = new ConfigWrite(filename);
-    if (!cfg->Init(false)) {
-        delete cfg;
-        LogReport(S_OK, L"cfg Init failed");
-        return E_FAIL;
-    }
-    if (!cfg->Run())
-    {
-        LogReport(S_OK, L"%ws configuration capture failed", WFUNCTION);
-    }
-    delete cfg;
-    return S_OK;
-}
+    // The custom action data format is "GUID|path", where GUID is the
+    // identifier of the current upgrade run, recorded in the file
+    // header (empty for the legacy save during product removal)
+    std::wstring data(caData ? caData : L"");
+    size_t sep = data.find(L'|');
+    std::wstring guid = (sep == std::wstring::npos) ?
+        std::wstring() : data.substr(0, sep);
+    std::wstring path = (sep == std::wstring::npos) ?
+        data : data.substr(sep + 1);
 
-HRESULT Restore(const PCWSTR filename)
-{
-    ConfigRead* cfg = new ConfigRead(filename);
-    if (!cfg->Init(true)) {
-        delete cfg;
-        return S_OK;  // best effort — missing file is not an error
-    }
-    if (cfg->Run())
+    LogReport(S_OK, L"%ws path = %ws upgrade id = %ws",
+             WFUNCTION, path.c_str(), guid.c_str());
+
+    if (path.empty())
     {
-        if (cfg->AdapterCount() == 0)
-        {
-            // The equalities below are vacuous when the file holds no
-            // adapters (an empty capture, e.g. a machine whose netkvm
-            // adapters are all DHCP-enabled): there is nothing to
-            // restore, and that must not be reported as a completed
-            // restoration
-            LogReport(S_OK, L"%ws found nothing to restore from %ws",
-                     WFUNCTION, filename);
+        LogReport(S_OK, L"%ws empty configuration path", WFUNCTION);
+        return S_OK;
+    }
+
+    // Each attempt rewrites the file from scratch, and an attempt
+    // that fails mid-way leaves it without the Complete marker, so it
+    // can never be mistaken for a completed capture
+    for (int attempt = 1; attempt <= CAPTURE_ATTEMPTS; attempt++)
+    {
+        ConfigWrite* cfg = new ConfigWrite(path.c_str(),
+            guid.empty() ? nullptr : guid.c_str());
+        if (!cfg->Init(false)) {
+            delete cfg;
+            LogReport(S_OK, L"cfg Init failed (attempt %d of %d)",
+                     attempt, CAPTURE_ATTEMPTS);
         }
-        else if (cfg->RestoredCount() == cfg->AdapterCount() &&
-            cfg->RoutesRestoredCount() == cfg->RoutesTotalCount() &&
-            !cfg->IpConfigFailed())
+        else if (cfg->Run())
         {
-            LogReport(S_OK, L"%ws restored the settings from %ws "
-                     L"(%d of %d adapter(s) matched)", WFUNCTION, filename,
-                     (int)cfg->RestoredCount(), (int)cfg->AdapterCount());
+            delete cfg;
+            return S_OK;
         }
         else
         {
-            // The tail names what did not make it back: the missing
-            // routes and the IP settings that failed to reapply -
-            // unlike the counts, which only count matched adapters
-            std::wstring failed;
-            if (cfg->RoutesRestoredCount() < cfg->RoutesTotalCount())
-            {
-                failed = L", routes not restored: " + cfg->FailedRoutes();
-            }
-            if (cfg->IpConfigFailed())
-            {
-                failed += L", the IP configuration failed on one or more adapter(s)";
-            }
-            LogReport(S_OK, L"%ws partially restored the settings from %ws "
-                     L"(%d of %d adapter(s) matched, %d of %d route(s)%ws)",
-                     WFUNCTION, filename,
-                     (int)cfg->RestoredCount(), (int)cfg->AdapterCount(),
-                     (int)cfg->RoutesRestoredCount(), (int)cfg->RoutesTotalCount(),
-                     failed.c_str());
+            delete cfg;
+            LogReport(S_OK, L"%ws configuration capture failed (attempt %d of %d)",
+                     WFUNCTION, attempt, CAPTURE_ATTEMPTS);
+        }
+
+        if (attempt < CAPTURE_ATTEMPTS)
+        {
+            Sleep(CAPTURE_RETRY_DELAY_MS);
         }
     }
-    else
+
+    LogReport(S_OK, L"%ws configuration capture failed after %d attempts, "
+             L"continuing without a backup", WFUNCTION, CAPTURE_ATTEMPTS);
+    // Best effort: a failed backup must not fail the installation
+    return S_OK;
+}
+
+HRESULT Restore(const PCWSTR caData)
+{
+    // The custom action data format is "GUID|path[|path...]": the
+    // first field is the upgrade-run identifier, the rest lists the
+    // candidate configuration files in order of preference. The list
+    // separator is '|' - a character Windows file names cannot
+    // contain, unlike ';'. A file that carries an UpgradeId header
+    // is only used when the header matches GUID and the capture
+    // completed; files without a header are used as-is
+    std::wstring data(caData ? caData : L"");
+    size_t sep = data.find(L'|');
+    std::wstring guid = (sep == std::wstring::npos) ?
+        std::wstring() : data.substr(0, sep);
+    std::wstring paths = (sep == std::wstring::npos) ?
+        data : data.substr(sep + 1);
+
+    size_t start = 0;
+    while (start <= paths.size())
     {
-        LogReport(S_OK, L"%ws cannot use %ws", WFUNCTION, filename);
+        size_t end = paths.find(L'|', start);
+        std::wstring path = paths.substr(start,
+            (end == std::wstring::npos) ? std::wstring::npos : end - start);
+
+        if (!path.empty())
+        {
+            ConfigRead* cfg = new ConfigRead(path.c_str(),
+                guid.empty() ? nullptr : guid.c_str());
+            bool used = false;
+            if (cfg->Init(true))
+            {
+                used = cfg->Run();
+                if (used)
+                {
+                    if (cfg->AdapterCount() == 0)
+                    {
+                        // The equalities below are vacuous when the file
+                        // holds no adapters (an empty capture, e.g. a
+                        // machine whose netkvm adapters are all
+                        // DHCP-enabled): there is nothing to restore, and
+                        // that must not be reported as a completed
+                        // restoration
+                        LogReport(S_OK, L"%ws found nothing to restore from %ws",
+                                 WFUNCTION, path.c_str());
+                    }
+                    else if (cfg->RestoredCount() == cfg->AdapterCount() &&
+                        cfg->RoutesRestoredCount() == cfg->RoutesTotalCount() &&
+                        !cfg->IpConfigFailed())
+                    {
+                        LogReport(S_OK, L"%ws restored the settings from %ws "
+                                 L"(%d of %d adapter(s) matched)", WFUNCTION, path.c_str(),
+                                 (int)cfg->RestoredCount(), (int)cfg->AdapterCount());
+                    }
+                    else
+                    {
+                        // The tail names what did not make it back: the missing
+                        // routes and the IP settings that failed to reapply -
+                        // unlike the counts, which only count matched adapters
+                        std::wstring failed;
+                        if (cfg->RoutesRestoredCount() < cfg->RoutesTotalCount())
+                        {
+                            failed = L", routes not restored: " + cfg->FailedRoutes();
+                        }
+                        if (cfg->IpConfigFailed())
+                        {
+                            failed += L", the IP configuration failed on one or more adapter(s)";
+                        }
+                        LogReport(S_OK, L"%ws partially restored the settings from %ws "
+                                 L"(%d of %d adapter(s) matched, %d of %d route(s)%ws)",
+                                 WFUNCTION, path.c_str(),
+                                 (int)cfg->RestoredCount(), (int)cfg->AdapterCount(),
+                                 (int)cfg->RoutesRestoredCount(), (int)cfg->RoutesTotalCount(),
+                                 failed.c_str());
+                    }
+                }
+                else
+                {
+                    LogReport(S_OK, L"%ws skipped %ws", WFUNCTION, path.c_str());
+                }
+            }
+            else
+            {
+                LogReport(S_OK, L"%ws cannot open %ws", WFUNCTION, path.c_str());
+            }
+            delete cfg;
+            if (used)
+            {
+                return S_OK;
+            }
+        }
+
+        if (end == std::wstring::npos)
+        {
+            break;
+        }
+        start = end + 1;
     }
-    delete cfg;
+
+    LogReport(S_OK, L"%ws found no usable configuration file, "
+             L"nothing to restore", WFUNCTION);
     return S_OK;
 }
 

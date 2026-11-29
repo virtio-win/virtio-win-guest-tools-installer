@@ -97,6 +97,13 @@ void Config::Close()
 
 bool ConfigWrite::Run()
 {
+    if (!upgrade_id.empty())
+    {
+        // Provenance header: allows the restore to verify that this
+        // file was written by the current upgrade run
+        cf->WriteLine(STRING_FORMAT, UPGRADEID, VT_BSTR, upgrade_id.c_str());
+    }
+
     // Static routes are not part of Win32_NetworkAdapterConfiguration,
     // so collect them separately, keyed by the interface index, to be
     // able to attach them to the owning adapter below. A failed
@@ -296,10 +303,16 @@ bool ConfigWrite::Run()
             return false;
         }
 
+        // Completion marker: lets the restore tell a completed capture
+        // (possibly with zero adapters to save, e.g. a DHCP-only
+        // machine) apart from a file left behind by a failed
+        // enumeration, which must not mask the fallback candidates
+        cf->WriteLine(INTEGER_FORMAT, COMPLETE, VT_I4, 1);
+
         // WriteLine failures are not propagated, so verify the stream
         // before declaring success: a write or flush error (e.g. a
         // full disk, or a record that could not even be formatted)
-        // must fail the capture so that Save reports it, instead of
+        // must fail the capture so that Save retries it, instead of
         // trusting a truncated file
         if (cf->WriteFailed() ||
             fflush(cf->GetHandle()) != 0 || ferror(cf->GetHandle()))
@@ -396,8 +409,12 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
     return true;
 }
 
-ConfigRead::ConfigRead(const PCWSTR filename) : Config(filename)
+ConfigRead::ConfigRead(const PCWSTR filename, const PCWSTR upgradeId) : Config(filename)
 {
+    if (upgradeId != nullptr)
+    {
+        expected_upgrade_id = upgradeId;
+    }
 }
 
 bool ConfigRead::IsValidIPv4Address(std::wstring const& address)
@@ -1145,16 +1162,72 @@ bool ConfigRead::RestoreRoutes(AdapterConfig& cfg, int ifIndex)
 bool ConfigRead::Run()
 {
     std::wstring line;
+    bool first = true;
+    bool has_header = false;
+    bool complete = false;
+    bool any_line = false;
 
     while (cf->ReadLine(line))
     {
+        // SplitStringAsVector consumes the line while parsing it, so
+        // blankness must be decided on the original record: a blank
+        // line neither counts as content (a whitespace-only file is
+        // rejected like an empty one) nor consumes the first-record
+        // check that guards the provenance header
+        const bool blank = (line.find_first_not_of(L" \t") ==
+            std::wstring::npos);
         std::vector<std::wstring> params;
         params = SplitStringAsVector(line, PARAMS_DELIM);
+
+        if (blank)
+        {
+            continue;
+        }
+
+        any_line = true;
+
+        if (first)
+        {
+            first = false;
+            if ((params.size() == 3) && (params[0] == UPGRADEID))
+            {
+                if (params[2] != expected_upgrade_id)
+                {
+                    LogReport(S_OK, L"The configuration was saved for a "
+                             L"different upgrade run (upgrade id %ws)",
+                             params[2].c_str());
+                    return false;
+                }
+                has_header = true;
+                continue;
+            }
+        }
+
+        if (!params.empty() && (params[0] == COMPLETE))
+        {
+            complete = true;
+            continue;
+        }
+
         if (ProcessParametesAsVector(params) == true && params[0] == SRVSNAME)
         {
             adapters.push_back(cur);
             cur = AdapterConfig();
         }
+    }
+
+    if (!any_line)
+    {
+        LogReport(S_OK, L"The configuration file is empty, skipping to "
+                 L"the next candidate");
+        return false;
+    }
+
+    if (has_header && !complete)
+    {
+        LogReport(S_OK, L"The configuration capture did not complete, "
+                 L"skipping to the next candidate file");
+        return false;
     }
 
     LogReport(S_OK, L"Parsed %d adapter(s) from config file", (int)adapters.size());

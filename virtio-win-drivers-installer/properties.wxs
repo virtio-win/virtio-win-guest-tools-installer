@@ -76,6 +76,28 @@
         <Binary Id="ConfManagementDll" SourceFile="../Libraries/x86/DrvInstCA.dll" />
 <?endif ?>
         <Property Id="VIOCONFFILENAME" Value="viocfg.cfg" />
+        <Property Id="VIOPRECONFFILENAME" Value="viocfg-pre.cfg" />
+        <!-- VIO_UPGRADE_ID is the per-run GUID set by CA_SetVioUpgradeId
+             during upgrades. It is embedded in viocfg-pre.cfg by the
+             pre-upgrade backup and validated by the restore, so a file
+             left over from a previous or failed upgrade is never used -->
+        <CustomAction
+            Id="CA_SetVioUpgradeId"
+            BinaryRef="ConfManagementDll"
+            DllEntry="GenerateUpgradeId"
+            Execute="immediate">
+        </CustomAction>
+        <!-- Immediate on purpose: it runs during execute script
+             generation, before RemoveExistingProducts removes the old
+             product's devices (see the sequencing comment in
+             installSequence.wxs), and reads its parameters from the
+             properties directly -->
+        <CustomAction
+            Id="CA_VIOBackupRoutes"
+            BinaryRef="ConfManagementDll"
+            DllEntry="BackupConfig"
+            Execute="immediate">
+        </CustomAction>
         <CustomAction
             Id="CA_RestoreVIOConfig"
             BinaryRef="ConfManagementDll"
@@ -86,7 +108,7 @@
 	<CustomAction
             Id="CA_RestoreVIOConfigProperty"
             Property = "CA_RestoreVIOConfig"
-            Value = "[INSTALLERDIR][VIOCONFFILENAME]" />
+            Value = "[VIO_UPGRADE_ID]|[INSTALLERDIR][VIOPRECONFFILENAME]|[INSTALLERDIR][VIOCONFFILENAME]" />
         <CustomAction
             Id="CA_SaveVIOConfig"
             BinaryRef="ConfManagementDll"
@@ -97,7 +119,7 @@
         <CustomAction
             Id="CA_SaveVIOConfigProperty"
             Property = "CA_SaveVIOConfig"
-            Value = "[INSTALLERDIR][VIOCONFFILENAME]" />
+            Value = "|[INSTALLERDIR][VIOCONFFILENAME]" />
         <CustomAction
             Id="CA_RollbackRestoreVIOConfig"
             BinaryRef="ConfManagementDll"
@@ -108,7 +130,7 @@
 	<CustomAction
             Id="CA_RollbackRestoreVIOConfigProperty"
             Property = "CA_RollbackRestoreVIOConfig"
-            Value = "[INSTALLERDIR][VIOCONFFILENAME]" />
+            Value = "[VIO_UPGRADE_ID]|[INSTALLERDIR][VIOPRECONFFILENAME]|[INSTALLERDIR][VIOCONFFILENAME]" />
 	<CustomAction Id="CA_ScheduleReboot"
             Property="REBOOT"
             Value="Force"

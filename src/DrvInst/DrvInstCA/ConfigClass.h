@@ -62,6 +62,8 @@ const PCWSTR DNSSRCHORD = _TEXT("DNSServerSearchOrder");
 const PCWSTR INDX = _TEXT("Index");
 const PCWSTR SRVSNAME = _TEXT("ServiceName");
 const PCWSTR IFINDEX = _TEXT("InterfaceIndex");
+const PCWSTR UPGRADEID = _TEXT("UpgradeId");
+const PCWSTR COMPLETE = _TEXT("Complete");
 
 const PCWSTR NETKVM = _TEXT("netkvm");
 
@@ -116,10 +118,18 @@ struct RouteConfig
 class ConfigWrite : public Config
 {
 public:
-    ConfigWrite(const PCWSTR filename) : Config(filename) { ; }
+    ConfigWrite(const PCWSTR filename, const PCWSTR upgradeId = nullptr)
+        : Config(filename)
+    {
+        if (upgradeId != nullptr)
+        {
+            upgrade_id = upgradeId;
+        }
+    }
     bool Run();
 private:
     bool CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& routes);
+    std::wstring upgrade_id;
 };
 
 struct AdapterConfig
@@ -157,7 +167,7 @@ struct AdapterConfig
 class ConfigRead : public Config
 {
 public:
-    ConfigRead(const PCWSTR filename);
+    ConfigRead(const PCWSTR filename, const PCWSTR upgradeId = nullptr);
     bool Run();
     size_t RestoredCount() const { return m_restored_count; }
     size_t AdapterCount() const { return m_adapters_count; }
@@ -191,6 +201,7 @@ private:
 protected:
     AdapterConfig cur;
     std::vector<AdapterConfig> adapters;
+    std::wstring expected_upgrade_id;
     size_t m_restored_count = 0;
     size_t m_adapters_count = 0;
     size_t m_routes_total = 0;
