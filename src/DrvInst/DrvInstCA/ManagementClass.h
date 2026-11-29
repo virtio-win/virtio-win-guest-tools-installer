@@ -52,6 +52,8 @@ public:
     bool Put(CComPtr<IWbemClassObject> pInInstClass, std::wstring const& propName, CComVariant* var);
     bool ExecMethod(CComPtr<IWbemClassObject> pInInstClass, std::wstring const& methodName, int* ret, bool adapter = true);
 
+    bool IsReadFailed() const { return m_bReadFailed; }
+
 protected:
     std::wstring m_wmiClass;
     std::wstring m_wmiNamespace;
@@ -60,6 +62,7 @@ protected:
     CComPtr<IWbemServices> m_pSvc;
     CComPtr<IWbemClassObject> m_pclsObj;
     bool m_bEnumFailed;
+    bool m_bReadFailed = false;
     static bool m_bSecurity;
 };
 

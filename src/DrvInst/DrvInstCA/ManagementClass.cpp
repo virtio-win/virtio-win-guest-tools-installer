@@ -200,6 +200,9 @@ bool ManagementClass::IsEnumFailed()
 std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)
 {
     std::wstring data;
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
     if (m_pclsObj != NULL)
     {
         CComVariant var_val;
@@ -208,15 +211,21 @@ std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)
         hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
         if (FAILED(hr))
         {
+            m_bReadFailed = true;
             LogReport(hr, L"GetStringProperty failed");
         }
         else if (var_val.vt == VT_BSTR)
         {
             data = var_val.bstrVal;
         }
+        else
+        {
+            m_bReadFailed = true;
+        }
     }
     else
     {
+        m_bReadFailed = true;
         LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     }
     return data;
@@ -284,6 +293,9 @@ bool ManagementClass::GetBoolProperty(std::wstring const& propName)
 
 int ManagementClass::GetIntProperty(std::wstring const& propName)
 {
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
     if (m_pclsObj != NULL)
     {
         CComVariant var_val;
@@ -294,6 +306,13 @@ int ManagementClass::GetIntProperty(std::wstring const& propName)
         {
             return var_val.lVal;
         }
+        // The read failed or returned a type other than VT_I4:
+        // the returned 0 is a default, not a real value
+        m_bReadFailed = true;
+    }
+    else
+    {
+        m_bReadFailed = true;
     }
     LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     return 0;

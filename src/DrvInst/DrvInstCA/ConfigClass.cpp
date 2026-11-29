@@ -220,6 +220,7 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
     }
 
     int total = 0;
+    bool read_failed = false;
 
     while (netroute.MoveNext())
     {
@@ -228,30 +229,59 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
         // are re-created by the TCP/IP stack itself.
         if (netroute.GetIntProperty(ROUTEPROTO) != ROUTE_PROTO_NETMGMT)
         {
+            if (netroute.IsReadFailed())
+            {
+                // The protocol read itself failed (returned 0, which
+                // doesn't match NetMgmt) — don't silently skip this route
+                LogReport(S_OK, L"Failed to read the route protocol");
+                read_failed = true;
+            }
             continue;
         }
 
         RouteConfig rc;
+        int metric = 0;
+        bool route_ok = true;
+
+        // DestinationPrefix
         rc.dst_prefix = netroute.GetStringProperty(DSTPREFIX);
+        if (netroute.IsReadFailed()) route_ok = false;
+
+        // NextHop
         rc.next_hop = netroute.GetStringProperty(NEXTHOP);
-        rc.metric = (unsigned int)netroute.GetIntProperty(ROUTEMETRIC);
+        if (netroute.IsReadFailed()) route_ok = false;
+
+        // RouteMetric
+        metric = netroute.GetIntProperty(ROUTEMETRIC);
+        if (netroute.IsReadFailed()) route_ok = false;
+
+        // InterfaceIndex
+        int ifindex = netroute.GetIntProperty(IFINDEX);
+        if (netroute.IsReadFailed()) route_ok = false;
+
+        if (!route_ok)
+        {
+            LogReport(S_OK, L"Skipping a route with unreadable properties");
+            read_failed = true;
+            continue;
+        }
 
         if (rc.dst_prefix.empty())
         {
             continue;
         }
 
-        int ifindex = netroute.GetIntProperty(IFINDEX);
+        rc.metric = (unsigned int)metric;
         routes[ifindex].push_back(rc);
         ++total;
         LogReport(S_OK, L"Found a static route %ws via %ws (metric %d) on interface %d",
                  rc.dst_prefix.c_str(), rc.next_hop.c_str(), rc.metric, ifindex);
     }
 
-    if (netroute.IsEnumFailed())
+    if (netroute.IsEnumFailed() || read_failed)
     {
-        LogReport(S_OK, L"Enumeration of %ws instances failed after a "
-                 L"partial collection", NETROUTE_CLASS);
+        LogReport(S_OK, L"Route collection incomplete after a partial "
+                 L"enumeration or a failed property read");
         return false;
     }
 
