@@ -410,7 +410,41 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
     RouteConfig rc;
     rc.dst_prefix = fields[0];
     rc.next_hop = fields[1];
-    rc.metric = (fields.size() == 3) ? (unsigned int)_wtoi(fields[2].c_str()) : 0;
+
+    unsigned int metric = 0;
+
+    if (fields.size() == 3)
+    {
+        // An explicit metric must be a plain decimal number within
+        // the route provider's uint16 range (the writer only ever
+        // emits 0-65535, so anything else is damage or tampering):
+        // _wtoi("garbage") returns 0 and _wtoi("-1") casts to a huge
+        // unsigned value, and either would silently corrupt the
+        // restored route
+        const std::wstring& digits = fields[2];
+        // Leading zeros are skipped first so that the significant
+        // length can bound the conversion below: a digit run long
+        // enough to overflow _wtoi is out of the uint16 range anyway
+        const size_t start = digits.find_first_not_of(L'0');
+        const size_t significant = (start == std::wstring::npos) ?
+            0 : (digits.size() - start);
+        const bool numeric = !digits.empty() &&
+            (digits.find_first_not_of(L"0123456789") == std::wstring::npos);
+        // Five significant digits at most, so _wtoi cannot overflow
+        const int parsed = (numeric && (significant <= 5) &&
+            (start != std::wstring::npos)) ? _wtoi(digits.c_str() + start) : 0;
+
+        if (!numeric || (significant > 5) || (parsed > 65535))
+        {
+            LogReport(S_OK, L"Skipping a route entry with an invalid "
+                     L"metric '%ws'", value.c_str());
+            return false;
+        }
+
+        metric = (unsigned int)parsed;
+    }
+
+    rc.metric = metric;
 
     cur.routes.push_back(rc);
 
