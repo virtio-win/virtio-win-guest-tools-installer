@@ -1207,7 +1207,18 @@ bool ConfigRead::Run()
 
         if (!params.empty() && (params[0] == COMPLETE))
         {
-            complete = true;
+            // The writer emits the marker as "Complete<TAB>3<TAB>1"
+            // (record name, VT_I4, value 1): accept it only in that
+            // exact shape, so that damaged content cannot pass for a
+            // completed capture.  A malformed marker simply leaves
+            // complete false, and the incomplete-capture check after
+            // the record loop rejects the file
+            if ((params.size() == 3) &&
+                (_wtoi(params[1].c_str()) == VT_I4) &&
+                (_wtoi(params[2].c_str()) == 1))
+            {
+                complete = true;
+            }
             continue;
         }
 
