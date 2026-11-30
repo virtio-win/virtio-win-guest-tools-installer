@@ -479,12 +479,19 @@ HRESULT Save(const PCWSTR caData, bool bestEffort)
         return S_OK;
     }
 
-    // Each attempt rewrites the file from scratch, and an attempt
-    // that fails mid-way leaves it without the Complete marker, so it
-    // can never be mistaken for a completed capture
+    // Every attempt is staged: the capture is written to a temporary
+    // file next to the target and replaces it only after a fully
+    // verified run, so a failed save can never truncate the previous
+    // backup - the legacy viocfg.cfg carries no completion marker,
+    // and a partially overwritten one would be applied as if it were
+    // complete.  A failed attempt still leaves the temporary file
+    // without the Complete marker, so the target itself is only ever
+    // replaced by a capture that flushed cleanly
+    std::wstring tmp = path + L".tmp";
+
     for (int attempt = 1; attempt <= CAPTURE_ATTEMPTS; attempt++)
     {
-        ConfigWrite* cfg = new ConfigWrite(path.c_str(),
+        ConfigWrite* cfg = new ConfigWrite(tmp.c_str(),
             guid.empty() ? nullptr : guid.c_str());
         if (!cfg->Init(false)) {
             delete cfg;
@@ -494,7 +501,14 @@ HRESULT Save(const PCWSTR caData, bool bestEffort)
         else if (cfg->Run())
         {
             delete cfg;
-            return S_OK;
+            if (MoveFileExW(tmp.c_str(), path.c_str(),
+                MOVEFILE_REPLACE_EXISTING) != 0)
+            {
+                return S_OK;
+            }
+            LogReport(S_OK, L"MoveFileExW failed with error %d moving %ws "
+                     L"to %ws (attempt %d of %d)", GetLastError(),
+                     tmp.c_str(), path.c_str(), attempt, CAPTURE_ATTEMPTS);
         }
         else
         {
@@ -508,6 +522,11 @@ HRESULT Save(const PCWSTR caData, bool bestEffort)
             Sleep(CAPTURE_RETRY_DELAY_MS);
         }
     }
+
+    // No attempt produced a verified capture: remove the staged file
+    // so it cannot be mistaken for a backup, and leave the previous
+    // target intact for the restore's fallback chain
+    DeleteFileW(tmp.c_str());
 
     if (bestEffort)
     {
@@ -534,7 +553,18 @@ HRESULT Restore(const PCWSTR caData)
     // separator is '|' - a character Windows file names cannot
     // contain, unlike ';'. A file that carries an UpgradeId header
     // is only used when the header matches GUID and the capture
-    // completed; files without a header are used as-is
+    // completed; files without a header are used as-is.
+    //
+    // Known limitation: the legacy candidate is looked up under the
+    // NEW product's INSTALLERDIR, but the old product's deferred
+    // uninstall writes its viocfg.cfg into the OLD product's
+    // directory - so an upgrade with a custom INSTALLERDIR cannot
+    // reach the legacy fallback unless the two directories happen to
+    // coincide.  Resolving the old location from the detected
+    // related product would close that gap; it is accepted because
+    // the pre-upgrade backup is the primary candidate on every
+    // upgrade and is written to the new directory, which the save
+    // path now creates itself.
     std::wstring data(caData ? caData : L"");
     size_t sep = data.find(L'|');
     std::wstring guid = (sep == std::wstring::npos) ?

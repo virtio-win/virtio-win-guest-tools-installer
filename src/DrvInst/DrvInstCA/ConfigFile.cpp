@@ -28,6 +28,7 @@
  */
 #include "stdafx.h"
 #include "configfile.h"
+#include <shlobj.h>
 
 ConfigFile::ConfigFile(std::wstring const& name)
 {
@@ -44,6 +45,32 @@ ConfigFile::~ConfigFile()
 bool ConfigFile::Open(bool read)
 {
     readMode = read;
+    if (!readMode)
+    {
+        // The configuration is written into the product's
+        // installation directory, which does not exist yet when the
+        // pre-upgrade backup runs: BackupConfig is an immediate
+        // action sequenced before RemoveExistingProducts, hours
+        // before CreateFolders builds the directory tree, and a
+        // custom INSTALLERDIR (e.g. D:\WGT) has never existed at
+        // all.  Create the parent chain explicitly - an upgrade
+        // with a custom target directory would otherwise skip the
+        // backup with ENOENT and lose the settings silently.
+        const size_t last_sep = fileName.find_last_of(L"\\/");
+        if (last_sep != std::wstring::npos && last_sep > 0)
+        {
+            std::wstring dir = fileName.substr(0, last_sep);
+            int res = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+            if ((res != ERROR_SUCCESS) && (res != ERROR_ALREADY_EXISTS))
+            {
+                // Log and let the open below report the failure: the
+                // directory may exist with a benign error code, and
+                // the open is the authoritative check
+                LogReport(S_OK, L"SHCreateDirectoryExW failed with error %d "
+                         L"creating %ws", res, dir.c_str());
+            }
+        }
+    }
     // _wfopen_s returns 0 on success and a nonzero errno on failure
     errno_t err = _wfopen_s(&fileHandle, fileName.c_str(), readMode ? L"r" : L"w");
     if (err != 0)
