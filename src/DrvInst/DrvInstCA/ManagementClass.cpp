@@ -70,6 +70,7 @@ bool ManagementClass::Connect()
     m_pEnumerator.Release();
     m_pSvc.Release();
     m_pLoc.Release();
+    m_pCtx.Release();
     m_bEnumFailed = false;
 
     if (m_bSecurity == false)
@@ -144,13 +145,40 @@ bool ManagementClass::Connect()
     return true;
 }
 
-bool ManagementClass::GetInstances()
+bool ManagementClass::GetInstances(const PCWSTR policyStore)
 {
     HRESULT hr;
 
     if (!Connect())
     {
         return false;
+    }
+
+    // The WMI operation context is the only way to scope the NetTCPIP
+    // store views: the provider ignores a 'WHERE Store =' filter (every
+    // instance of the default, active view reports the active store),
+    // but honors a PolicyStore value in the context.  The registry is
+    // not an alternative cross-check - the classic PersistentRoutes
+    // keys stay empty on current Windows, the persistent routes live
+    // in the provider's own store.
+    if (policyStore != nullptr)
+    {
+        hr = CoCreateInstance(CLSID_WbemContext, NULL, CLSCTX_INPROC_SERVER,
+            IID_IWbemContext, (LPVOID*)&m_pCtx);
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"Cannot create the WMI operation context");
+            return false;
+        }
+
+        CComVariant varStore(policyStore);
+        hr = m_pCtx->SetValue(L"PolicyStore", 0, &varStore);
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"Cannot set the PolicyStore context value");
+            m_pCtx.Release();
+            return false;
+        }
     }
 
     std::wstring m_wmiAdr;
@@ -160,7 +188,7 @@ bool ManagementClass::GetInstances()
         bstr_t("WQL"),
         bstr_t(m_wmiAdr.c_str()),
         WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-        NULL,
+        m_pCtx,
         &m_pEnumerator);
 
     if (m_pEnumerator == NULL)

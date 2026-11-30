@@ -77,6 +77,13 @@ const PCWSTR SETDNSSRCORD_METHOD = _TEXT("SetDNSServerSearchOrder");
 
 const PCWSTR ROUTE = _TEXT("Route");
 
+// Route records are 'prefix,nexthop[,metric[,store]]'.  The optional
+// 4th field is the store marker and is only ever written for routes
+// that were captured from the active store alone; records without it
+// (everything written by earlier versions) are persistent, so the
+// old format stays valid for both older readers and older writers.
+const PCWSTR ROUTE_ACTIVE_FLAG = _TEXT("a");
+
 const PCWSTR NETROUTE_CLASS = _TEXT("MSFT_NetRoute");
 const PCWSTR NETROUTE_NAMESPACE = _TEXT("ROOT\\StandardCimv2");
 const PCWSTR DSTPREFIX = _TEXT("DestinationPrefix");
@@ -84,6 +91,15 @@ const PCWSTR NEXTHOP = _TEXT("NextHop");
 const PCWSTR ROUTEMETRIC = _TEXT("RouteMetric");
 const PCWSTR ROUTEPROTO = _TEXT("Protocol");
 const PCWSTR CREATE_ROUTE_METHOD = _TEXT("Create");
+const PCWSTR POLICYSTORE = _TEXT("PolicyStore");
+
+// The NetTCPIP provider writes a route created without an explicit
+// PolicyStore to both the active and the persistent store ('route add
+// -p' semantics); an explicit store scopes the creation to it (and
+// Create rejects PersistentStore outright - persistence is only
+// reachable through the store-pairing default).
+const PCWSTR POLICY_STORE_ACTIVE = _TEXT("ActiveStore");
+const PCWSTR POLICY_STORE_PERSISTENT = _TEXT("PersistentStore");
 
 // Routes added by 'route add -p', netsh or New-NetRoute report
 // MSFT_NetRoute.Protocol == NetMgmt (3). The value is also passed
@@ -112,6 +128,13 @@ struct RouteConfig
     std::wstring dst_prefix;
     std::wstring next_hop;
     unsigned int metric = 0;
+    // True when the route was captured from the persistent store as
+    // well as the active one.  The default keeps records written
+    // before the distinction existed (and a capture whose persistent
+    // store enumeration failed) on the safe side: restoring a route
+    // as persistent preserves it, marking it active-only loses it at
+    // the next reboot.
+    bool persistent = true;
     bool restored = false;
 };
 

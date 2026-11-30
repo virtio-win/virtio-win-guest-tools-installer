@@ -383,6 +383,14 @@ bool ConfigWrite::Run()
                         std::wstring value = rc.dst_prefix + STRING_DELIM +
                             rc.next_hop + STRING_DELIM +
                             std::to_wstring(rc.metric);
+                        if (!rc.persistent)
+                        {
+                            // The store marker is only appended for
+                            // active-only routes, so every 3-field record
+                            // ever written keeps its persistent meaning
+                            value += STRING_DELIM;
+                            value += ROUTE_ACTIVE_FLAG;
+                        }
                         cf->WriteLine(STRING_FORMAT, ROUTE, VT_BSTR, value.c_str());
                     }
                 }
@@ -430,6 +438,74 @@ bool ConfigWrite::Run()
 
 bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& routes)
 {
+    // The persistent-store view, needed to tell persistent routes
+    // apart from active-only ones: every instance the default
+    // (active) view serves reports the active store, so store
+    // membership can only come from a second, PolicyStore-scoped
+    // enumeration.  The persistent entries carry an empty or 'any'
+    // (65535) protocol and may have no interface binding at all
+    // ('route add -p' without 'if' persists unbound routes), so the
+    // only stable match key is the prefix and next hop pair.
+    //
+    // This enumeration is best-effort by design: when it fails, the
+    // routes are still collected and saved, but all of them are
+    // marked persistent - the historical behavior, which promotes
+    // active-only routes to persistent on restore - because the
+    // alternative (marking them active-only on a guess) would lose
+    // them at the next reboot.  Losing the distinction is recoverable,
+    // losing the routes is not.
+    std::set<std::pair<std::wstring, std::wstring> > persistent_routes;
+    bool persistent_known = false;
+    {
+        ManagementClass persistent(NETROUTE_CLASS, NETROUTE_NAMESPACE);
+
+        // No WHERE clause in this query: combined with the PolicyStore
+        // context the provider returns instances without their
+        // properties, so the store is enumerated in full instead
+        // (it only holds manually added routes and stays small)
+        if (!persistent.GetInstances(POLICY_STORE_PERSISTENT))
+        {
+            LogReport(S_OK, L"Cannot enumerate the persistent route store, "
+                     L"all captured routes will be restored as persistent");
+        }
+        else
+        {
+            bool persistent_read_failed = false;
+
+            while (persistent.MoveNext())
+            {
+                std::wstring dst = persistent.GetStringProperty(DSTPREFIX);
+                bool dst_ok = !persistent.IsReadFailed();
+                std::wstring nh = persistent.GetStringProperty(NEXTHOP);
+                bool nh_ok = !persistent.IsReadFailed();
+
+                if (!dst_ok || !nh_ok)
+                {
+                    LogReport(S_OK, L"Skipping a persistent route entry "
+                             L"with unreadable properties");
+                    persistent_read_failed = true;
+                    continue;
+                }
+
+                if (!dst.empty())
+                {
+                    persistent_routes.insert(std::make_pair(dst, nh));
+                }
+            }
+
+            if (persistent.IsEnumFailed() || persistent_read_failed)
+            {
+                LogReport(S_OK, L"The persistent route store enumeration "
+                         L"was incomplete, all captured routes will be "
+                         L"restored as persistent");
+            }
+            else
+            {
+                persistent_known = true;
+            }
+        }
+    }
+
     ManagementClass netroute(NETROUTE_CLASS, NETROUTE_NAMESPACE);
 
     if (!netroute.GetInstances())
@@ -491,10 +567,17 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
         }
 
         rc.metric = (unsigned int)metric;
+        // A route is persistent exactly when the persistent view holds
+        // a matching entry; an unreadable persistent view degrades to
+        // persistent for every route (see above)
+        rc.persistent = !persistent_known ||
+            (persistent_routes.find(std::make_pair(rc.dst_prefix, rc.next_hop)) !=
+                persistent_routes.end());
         routes[ifindex].push_back(rc);
         ++total;
-        LogReport(S_OK, L"Found a static route %ws via %ws (metric %d) on interface %d",
-                 rc.dst_prefix.c_str(), rc.next_hop.c_str(), rc.metric, ifindex);
+        LogReport(S_OK, L"Found a static route %ws via %ws (metric %d) on interface %d%ws",
+                 rc.dst_prefix.c_str(), rc.next_hop.c_str(), rc.metric, ifindex,
+                 rc.persistent ? L"" : L" (active store only)");
     }
 
     if (netroute.IsEnumFailed() || read_failed)
@@ -611,12 +694,14 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
     std::wstring value = vector[2];
     std::vector<std::wstring> fields = SplitStringAsVector(vector[2], STRING_DELIM);
 
-    // The writer always emits exactly three fields - prefix, next
-    // hop, metric - so a record with any other field count was not
-    // produced by it: damage or tampering, not a shorter variant of
-    // a valid record (a two-field record used to be accepted with
-    // the most-preferred metric 0 silently substituted)
-    if ((fields.size() != 3) || fields[0].empty())
+    // The writer emits exactly three fields - prefix, next hop,
+    // metric - for a persistent route, and a fourth one - the store
+    // marker - for a route captured from the active store alone, so
+    // a record with any other field count was not produced by it:
+    // damage or tampering, not a shorter variant of a valid record
+    // (a two-field record used to be accepted with the
+    // most-preferred metric 0 silently substituted)
+    if (((fields.size() != 3) && (fields.size() != 4)) || fields[0].empty())
     {
         LogReport(S_OK, L"Skipping a malformed route entry '%ws'", value.c_str());
         m_route_parse_failed = true;
@@ -657,6 +742,25 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
     }
 
     metric = (unsigned int)parsed;
+
+    if (fields.size() == 4)
+    {
+        // The 4th field is the store marker: the writer only ever emits
+        // ROUTE_ACTIVE_FLAG here (the record of a route captured from
+        // the active store alone), so anything else is damage or
+        // tampering and takes the same rejection path as a malformed
+        // metric.  Records without the field keep the persistent
+        // default set on the RouteConfig above
+        if (fields[3].compare(ROUTE_ACTIVE_FLAG) != 0)
+        {
+            LogReport(S_OK, L"Skipping a route entry with an invalid store "
+                     L"marker '%ws'", value.c_str());
+            m_route_parse_failed = true;
+            return false;
+        }
+
+        rc.persistent = false;
+    }
 
     rc.metric = metric;
 
@@ -1189,10 +1293,19 @@ bool ConfigRead::RestoreRoutes(AdapterConfig& cfg, int ifIndex)
         }
         else
         {
-            // PolicyStore is deliberately not passed: per the NetTCPIP
-            // documentation, a route created without it is written to both
-            // the active and the persistent store, surviving reboots just
-            // like 'route add -p' does.
+            // Each route is restored into the store it was captured
+            // from, instead of silently promoting active-only ones to
+            // persistent.  A persistent route is created without
+            // PolicyStore: per the NetTCPIP documentation the provider
+            // then writes both the active and the persistent store,
+            // surviving reboots exactly like 'route add -p'.  An
+            // active-only route is created with PolicyStore=ActiveStore
+            // ('route add' without -p semantics); the accepted
+            // consequence is that it does not survive the reboot a
+            // driver upgrade often requires - admins should anticipate
+            // this.  (Create rejects PolicyStore=PersistentStore, so
+            // persistence is only reachable through the store-pairing
+            // default.)
 
             bool bAll = true;
 
@@ -1219,6 +1332,11 @@ bool ConfigRead::RestoreRoutes(AdapterConfig& cfg, int ifIndex)
                 CComVariant var_ifindex((int)ifIndex);
                 CComVariant var_metric((int)rc.metric);
                 CComVariant var_protocol(ROUTE_PROTO_NETMGMT);
+                CComVariant var_store;
+                if (!rc.persistent)
+                {
+                    var_store = POLICY_STORE_ACTIVE;
+                }
                 int ret = -1;
 
                 if (netroute.Put(pInInstClass, DSTPREFIX, &var_prefix) &&
@@ -1226,13 +1344,19 @@ bool ConfigRead::RestoreRoutes(AdapterConfig& cfg, int ifIndex)
                     netroute.Put(pInInstClass, IFINDEX, &var_ifindex) &&
                     netroute.Put(pInInstClass, ROUTEMETRIC, &var_metric) &&
                     netroute.Put(pInInstClass, ROUTEPROTO, &var_protocol) &&
+                    // PolicyStore is only passed for active-only routes:
+                    // a persistent route must rely on the no-PolicyStore
+                    // store pairing above
+                    (rc.persistent ||
+                     netroute.Put(pInInstClass, POLICYSTORE, &var_store)) &&
                     netroute.ExecMethod(pInInstClass, CREATE_ROUTE_METHOD, &ret, false))
                 {
                     if (ret == 0)
                     {
                         rc.restored = true;
-                        LogReport(S_OK, L"Restored the route %ws via %ws on interface %d",
-                                 rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex);
+                        LogReport(S_OK, L"Restored the route %ws via %ws on interface %d%ws",
+                                 rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex,
+                                 rc.persistent ? L"" : L" (active store only)");
                     }
                     else
                     {

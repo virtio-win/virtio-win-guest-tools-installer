@@ -39,7 +39,11 @@ public:
     ~ManagementClass();
 
     bool Connect();
-    bool GetInstances();
+    // The optional policy store scopes the NetTCPIP store views: the
+    // provider serves the active store unless the WMI operation
+    // context carries a PolicyStore value (the mechanism behind
+    // 'Get-NetRoute -PolicyStore')
+    bool GetInstances(const PCWSTR policyStore = nullptr);
     bool MoveNext();
     bool IsEnumFailed();
     std::wstring GetStringProperty(std::wstring const& propName);
@@ -61,6 +65,10 @@ protected:
     CComPtr<IEnumWbemClassObject> m_pEnumerator;
     CComPtr<IWbemServices> m_pSvc;
     CComPtr<IWbemClassObject> m_pclsObj;
+    // Held for the lifetime of the enumerator, not only for the
+    // ExecQuery call: the query is half-synchronous, so the provider
+    // may still be reading the context after the call returns
+    CComPtr<IWbemContext> m_pCtx;
     bool m_bEnumFailed;
     bool m_bReadFailed = false;
     static bool m_bSecurity;
