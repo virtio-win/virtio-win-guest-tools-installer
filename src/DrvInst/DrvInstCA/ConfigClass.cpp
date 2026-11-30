@@ -143,8 +143,35 @@ bool ConfigWrite::Run()
                 // the capture silently while the capture looks
                 // complete.  Skip only this adapter, keep enumerating
                 // the rest, and log the loss at the point it happens.
-                LogReport(S_OK, L"Failed to read the service name of an "
-                         L"adapter, skipping it: its settings are not saved");
+                // Name the adapter as precisely as the reads allow -
+                // every other capture failure in this loop is
+                // attributed by MAC address or interface index, and
+                // "an adapter" would leave the loss unattributed
+                std::wstring failed_mac = nac->GetStringProperty(MACADDR);
+                if (!nac->IsReadFailed())
+                {
+                    LogReport(S_OK, L"Failed to read the service name of "
+                             L"mac=%ws, skipping it: its settings are "
+                             L"not saved", failed_mac.c_str());
+                }
+                else
+                {
+                    int failed_ifindex = nac->GetIntProperty(IFINDEX);
+                    if (!nac->IsReadFailed())
+                    {
+                        LogReport(S_OK, L"Failed to read the service name of "
+                                 L"the adapter with the interface index %d, "
+                                 L"skipping it: its settings are not saved",
+                                 failed_ifindex);
+                    }
+                    else
+                    {
+                        LogReport(S_OK, L"Failed to read the service name of "
+                                 L"an adapter whose MAC address and interface "
+                                 L"index are also unreadable, skipping it: "
+                                 L"its settings are not saved");
+                    }
+                }
                 continue;
             }
             if ((srvname.compare(NETKVM)) == 0)
@@ -582,12 +609,14 @@ bool ConfigRead::ProcessArrayOfStrings(std::vector<std::wstring>& vector)
     return false;
 }
 
-// The writer emits every record with a fixed variant type.  The
-// dispatch in ProcessParametesAsVector must not send a record to
-// the handler of another type: a Route entry typed VT_I4, for
-// example, would reach ProcessInteger, whose unknown-name fallback
-// drops it silently - indistinguishable from an unknown record -
-// instead of rejecting the malformed shape
+// The writer emits a fixed set of records, each with a fixed
+// variant type.  The dispatch in ProcessParametesAsVector must not
+// send a record to the handler of another type: a Route entry
+// typed VT_I4, for example, would reach ProcessInteger, whose
+// unknown-name fallback drops it silently - indistinguishable from
+// an unknown record - instead of rejecting the malformed shape.
+// Unknown record names are rejected as well: the writer never
+// emits them, so in a file it produced they are damage
 static bool RecordTypeMatches(const std::wstring& name, int type)
 {
     static const struct
@@ -621,9 +650,7 @@ static bool RecordTypeMatches(const std::wstring& name, int type)
             return (type == record.type);
         }
     }
-    // Unknown names keep the pre-existing behavior: the handlers
-    // drop them through their own default branches
-    return true;
+    return false;
 }
 
 bool ConfigRead::ProcessParametesAsVector(std::vector<std::wstring>& vector)
@@ -632,18 +659,23 @@ bool ConfigRead::ProcessParametesAsVector(std::vector<std::wstring>& vector)
     bool res = false;
 
     if (vector.size() != 3)
+    {
+        LogReport(S_OK, L"Record has an unexpected field count %d",
+                 (int)vector.size());
         return res;
+    }
 
     int type = _wtoi(vector[1].c_str());
 
     if (!RecordTypeMatches(vector[0], type))
     {
-        // A known record name with a type the writer never emits
-        // for it is damage: reject the record instead of letting
-        // the dispatch below hand it to the handler of another
-        // type, which would drop it as unrecognized
-        LogReport(S_OK, L"Record %ws has an unexpected type %d",
-                 vector[0].c_str(), type);
+        // A record name the writer never emits, or a known name
+        // with a type it never emits for it, is damage: reject the
+        // record instead of letting the dispatch below hand it to
+        // the handler of another type, which would drop it as
+        // unrecognized
+        LogReport(S_OK, L"Record %ws with type %d does not match any "
+                 L"record the writer emits", vector[0].c_str(), type);
         return false;
     }
 
@@ -1233,11 +1265,29 @@ bool ConfigRead::Run()
     {
         if (!restored.count(i))
         {
-            LogReport(S_OK, L"ERROR: adapter mac=%ws svc=%ws not restored "
-                     L"after %d attempts",
-                     adapters[i].mac_addr.c_str(),
-                     adapters[i].srvc_name.c_str(),
-                     RESTORE_MAX_RETRIES);
+            // An adapter can reach this point with its IP settings
+            // already applied: the interface-index read failed on
+            // every attempt, so only its routes stayed pending.
+            // Say which half is missing - a blanket "not restored"
+            // would send whoever reads the log to reconfigure an
+            // adapter whose IP configuration is already back
+            if (adapters[i].ip_settings_applied)
+            {
+                LogReport(S_OK, L"ERROR: routes of adapter mac=%ws svc=%ws "
+                         L"not restored after %d attempts (the IP settings "
+                         L"were applied)",
+                         adapters[i].mac_addr.c_str(),
+                         adapters[i].srvc_name.c_str(),
+                         RESTORE_MAX_RETRIES);
+            }
+            else
+            {
+                LogReport(S_OK, L"ERROR: adapter mac=%ws svc=%ws not restored "
+                         L"after %d attempts",
+                         adapters[i].mac_addr.c_str(),
+                         adapters[i].srvc_name.c_str(),
+                         RESTORE_MAX_RETRIES);
+            }
         }
     }
 

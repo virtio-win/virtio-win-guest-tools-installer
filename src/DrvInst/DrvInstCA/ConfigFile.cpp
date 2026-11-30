@@ -112,11 +112,20 @@ bool ConfigFile::WriteLine(wchar_t const* const fmt, ...)
         int formatted = vswprintf(wcstr, 1024, fmt, list);
         va_end(list);
 
-        if (formatted < 0)
+        // A record longer than the buffer must fail under both
+        // return conventions: C99 vswprintf returns a negative
+        // value on truncation, while the C11/snprintf-aligned CRT
+        // (what the UCRT implements) returns the number of
+        // characters that would have been needed - a positive
+        // value.  A successful write can never return the buffer
+        // size or more, so this admits no false positives, and a
+        // truncated record can never pass for a written one.
+        if ((formatted < 0) ||
+            (formatted >= (int)(sizeof(wcstr) / sizeof(wcstr[0]))))
         {
-            // vswprintf leaves the buffer unterminated on failure,
-            // so it must not be written or logged as-is: treat the
-            // record as failed here, like a failed write below
+            // The record did not fit or could not be formatted, so
+            // it must not be written: treat it as failed here, like
+            // a failed write below
             LogReport(S_OK, L"vswprintf failed with errno %d writing to %ws",
                      errno, fileName.c_str());
             m_write_failed = true;
