@@ -1278,18 +1278,11 @@ bool ConfigRead::RestoreRoutes(AdapterConfig& cfg, int ifIndex)
     for (int attempt = 1; attempt <= ROUTE_RESTORE_ATTEMPTS; attempt++)
     {
         ManagementClass netroute(NETROUTE_CLASS, NETROUTE_NAMESPACE);
-        CComPtr<IWbemClassObject> pInInstClass = nullptr;
 
         if (!netroute.Connect())
         {
             LogReport(S_OK, L"Cannot connect to %ws (attempt %d of %d)",
                      NETROUTE_NAMESPACE, attempt, ROUTE_RESTORE_ATTEMPTS);
-        }
-        else if (!netroute.GetMethod(CREATE_ROUTE_METHOD, pInInstClass))
-        {
-            LogReport(S_OK, L"Cannot get the %ws method of %ws (attempt %d of %d)",
-                     CREATE_ROUTE_METHOD, NETROUTE_CLASS,
-                     attempt, ROUTE_RESTORE_ATTEMPTS);
         }
         else
         {
@@ -1315,6 +1308,21 @@ bool ConfigRead::RestoreRoutes(AdapterConfig& cfg, int ifIndex)
 
                 if (rc.restored)
                 {
+                    continue;
+                }
+
+                // The input instance is spawned per route: a Put on
+                // an instance reused across routes leaves the property
+                // in place, so the PolicyStore parameter put for an
+                // active-only route would create a later persistent
+                // route in the active store alone
+                CComPtr<IWbemClassObject> pInInstClass = nullptr;
+                if (!netroute.GetMethod(CREATE_ROUTE_METHOD, pInInstClass))
+                {
+                    LogReport(S_OK, L"Cannot get the %ws method of %ws (attempt %d of %d)",
+                             CREATE_ROUTE_METHOD, NETROUTE_CLASS,
+                             attempt, ROUTE_RESTORE_ATTEMPTS);
+                    bAll = false;
                     continue;
                 }
 
