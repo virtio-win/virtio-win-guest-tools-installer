@@ -386,7 +386,17 @@ HRESULT Restore(const PCWSTR filename)
     }
     if (cfg->Run())
     {
-        if (cfg->RestoredCount() == cfg->AdapterCount() &&
+        if (cfg->AdapterCount() == 0)
+        {
+            // The equalities below are vacuous when the file holds no
+            // adapters (an empty capture, e.g. a machine whose netkvm
+            // adapters are all DHCP-enabled): there is nothing to
+            // restore, and that must not be reported as a completed
+            // restoration
+            LogReport(S_OK, L"%ws found nothing to restore from %ws",
+                     WFUNCTION, filename);
+        }
+        else if (cfg->RestoredCount() == cfg->AdapterCount() &&
             cfg->RoutesRestoredCount() == cfg->RoutesTotalCount() &&
             !cfg->IpConfigFailed())
         {
