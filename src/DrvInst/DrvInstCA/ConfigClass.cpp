@@ -519,6 +519,7 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
     if ((fields.size() != 3) || fields[0].empty())
     {
         LogReport(S_OK, L"Skipping a malformed route entry '%ws'", value.c_str());
+        m_route_parse_failed = true;
         return false;
     }
 
@@ -551,6 +552,7 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
     {
         LogReport(S_OK, L"Skipping a route entry with an invalid "
                  L"metric '%ws'", value.c_str());
+        m_route_parse_failed = true;
         return false;
     }
 
@@ -1227,6 +1229,18 @@ bool ConfigRead::Run()
     {
         LogReport(S_OK, L"The configuration capture did not complete, "
                  L"skipping to the next candidate file");
+        return false;
+    }
+
+    if (has_header && m_route_parse_failed)
+    {
+        // The writer never emits a record ProcessRoute rejects, so a
+        // rejected record in a tagged file means damage: reject the
+        // candidate instead of restoring a subset of its routes, and
+        // let the fallback chain move on.  Untagged legacy files keep
+        // the lenient behavior - the record is dropped and logged
+        LogReport(S_OK, L"The configuration file contains a malformed "
+                 L"route record, skipping to the next candidate file");
         return false;
     }
 
