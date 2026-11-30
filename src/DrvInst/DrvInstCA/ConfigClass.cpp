@@ -257,6 +257,18 @@ bool ConfigWrite::Run()
             }
         }
 
+        // A timeout or a failure of Next() also ends the loop above,
+        // after the adapters enumerated so far were written: without
+        // this check the flush below succeeds and the capture is
+        // reported as good with the remaining adapters missing - the
+        // same check CollectStaticRoutes performs after its loop
+        if (nac->IsEnumFailed())
+        {
+            LogReport(S_OK, L"Enumeration of %ws instances failed after "
+                     L"a partial capture", CLASS_NAME);
+            return false;
+        }
+
         // WriteLine failures are not propagated, so verify the stream
         // before declaring success: a write or flush error (e.g. a
         // full disk) must fail the capture so that Save reports it,
