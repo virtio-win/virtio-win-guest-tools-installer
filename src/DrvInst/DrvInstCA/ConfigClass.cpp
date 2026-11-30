@@ -727,6 +727,10 @@ bool ConfigRead::ProcessParametesAsVector(std::vector<std::wstring>& vector)
     {
         LogReport(S_OK, L"Record %ws has an unexpected field count %d",
                  vector[0].c_str(), (int)vector.size());
+        // A shape failure is a parse failure like any other: it
+        // feeds the flag that rejects a tagged candidate, exactly
+        // like a mistyped or malformed record below
+        m_route_parse_failed = true;
         return res;
     }
 

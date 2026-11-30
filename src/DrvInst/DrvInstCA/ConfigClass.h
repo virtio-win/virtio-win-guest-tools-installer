@@ -211,8 +211,9 @@ protected:
     // matched-adapter and route counts cannot see such failures
     bool m_ip_config_failed = false;
     // Sticky for the whole run: a record failed to parse - malformed
-    // route content, or a record shape (name/type combination) the
-    // writer never emits.  A tagged (UpgradeId) candidate is rejected
-    // wholesale, a legacy file only drops the record
+    // route content, a wrong field count, or a record shape (name
+    // or name/type combination) the writer never emits.  A tagged
+    // (UpgradeId) candidate is rejected wholesale, a legacy file
+    // only drops the record
     bool m_route_parse_failed = false;
 };
