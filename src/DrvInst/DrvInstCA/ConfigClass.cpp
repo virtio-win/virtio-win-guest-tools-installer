@@ -136,34 +136,86 @@ bool ConfigWrite::Run()
         while (nac->MoveNext())
         {
             std::wstring srvname = nac->GetStringProperty(SRVSNAME);
+            if (nac->IsReadFailed())
+            {
+                // An unreadable service name must not read as
+                // "not netkvm": the adapter would be dropped from
+                // the capture silently while the capture looks
+                // complete.  Skip only this adapter, keep enumerating
+                // the rest, and log the loss at the point it happens.
+                LogReport(S_OK, L"Failed to read the service name of an "
+                         L"adapter, skipping it: its settings are not saved");
+                continue;
+            }
             if ((srvname.compare(NETKVM)) == 0)
             {
                 int ifindex = nac->GetIntProperty(IFINDEX);
-                if (nac->IsReadFailed())
+                bool ifindex_ok = !nac->IsReadFailed();
+                if (!ifindex_ok)
                 {
-                    // The interface index is unknown, so the route lookup
-                    // below misses and the adapter is saved without its
-                    // routes: its IP configuration is more important, and
-                    // the collection retry above covers route-level
-                    // failures only. Log the loss instead of dropping it
-                    // silently.
+                    // The interface index is unknown, so the routes of
+                    // this adapter cannot be looked up below: its IP
+                    // configuration is more important, and the
+                    // collection retry above covers route-level
+                    // failures only. Log the loss instead of dropping
+                    // it silently.
                     LogReport(S_OK, L"Failed to read the interface index "
-                             L"of mac=%ws, saving without routes",
+                             L"of mac=%ws, cannot attach its routes",
                              nac->GetStringProperty(MACADDR).c_str());
                 }
+                // Never look the routes up by the read-failure default
+                // 0: as far as this capture can tell, an adapter with
+                // an unknown index owns no routes
                 std::map<int, std::vector<RouteConfig> >::const_iterator it =
-                    routes.find(ifindex);
+                    ifindex_ok ? routes.find(ifindex) : routes.end();
                 bool hasRoutes = (it != routes.end() && !it->second.empty());
                 // IPEnabled is only set for IPv4-bound adapters, but
-                // IPv6-only adapters can still own static routes
-                bool bStaticIP = nac->GetBoolProperty(IPEN) &&
-                    !nac->GetBoolProperty(DHCPEN);
+                // IPv6-only adapters can still own static routes.
+                // Both reads always run: the old expression
+                // short-circuited past DHCPEnabled whenever IPEnabled
+                // was false, read failure or not.
+                bool ip_en = nac->GetBoolProperty(IPEN);
+                bool ip_en_ok = !nac->IsReadFailed();
+                bool dhcp_en = nac->GetBoolProperty(DHCPEN);
+                bool dhcp_en_ok = !nac->IsReadFailed();
+                bool bStaticIP = ip_en && !dhcp_en;
+
+                if (!ip_en_ok || !dhcp_en_ok)
+                {
+                    // A failed IPEnabled/DHCPEnabled read must not
+                    // read as "not static" either: that would silently
+                    // drop the IP records of a static adapter, and an
+                    // IPv6-only adapter with routes would be skipped
+                    // below and lose them as well.  Save the IP
+                    // settings conservatively instead: the restore
+                    // applies them per field and skips what was not
+                    // readable (empty arrays), so an adapter that is
+                    // really DHCP-enabled at worst gets its readable
+                    // arrays reapplied, and the assumption is logged
+                    // here rather than hidden in the file.
+                    LogReport(S_OK, L"Failed to read the IP configuration "
+                             L"flags of mac=%ws, saving the IP settings "
+                             L"conservatively",
+                             nac->GetStringProperty(MACADDR).c_str());
+                    bStaticIP = true;
+                }
 
                 if (!bStaticIP && !hasRoutes)
                 {
                     // DHCP-enabled and IPv6-only adapters don't need
                     // their IP settings saved, but they still can own
-                    // static routes
+                    // static routes.  With an unreadable interface
+                    // index such routes cannot be attached, so the
+                    // adapter is dropped as a whole - say so, the
+                    // index-read failure above does not mention it.
+                    if (!ifindex_ok)
+                    {
+                        LogReport(S_OK, L"Skipping mac=%ws without static IP "
+                                 L"settings: its interface index is "
+                                 L"unreadable, so any routes it owns are "
+                                 L"not saved either",
+                                 nac->GetStringProperty(MACADDR).c_str());
+                    }
                     continue;
                 }
 
