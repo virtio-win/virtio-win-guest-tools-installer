@@ -1100,56 +1100,70 @@ bool ConfigRead::Run()
                 {
                     LogReport(S_OK, L"Restoring adapter mac=%ws (attempt %d)",
                              mac.c_str(), attempt);
-                    // The interface index only anchors the routes: an
-                    // adapter without routes must still get its IP
-                    // settings applied when the index cannot be read
-                    // (RestoreRoutes ignores the index for an empty
-                    // route list, so 0 is a harmless placeholder)
+                    // The interface index only anchors the routes, so
+                    // it must not gate the IP settings: an adapter
+                    // with routes whose index cannot be read is left
+                    // pending below (RestoreRoutes ignores the index
+                    // for an empty route list, so 0 is a harmless
+                    // placeholder), and the IP configuration is
+                    // applied as soon as the adapter is matched -
+                    // once, because a pending adapter is revisited by
+                    // every attempt and must not get its IP
+                    // configuration reapplied each time
                     int ifindex = 0;
+                    bool ifindex_ok = true;
                     if (!adapters[i].routes.empty())
                     {
                         ifindex = nac->GetIntProperty(IFINDEX);
-                        if (nac->IsReadFailed())
+                        ifindex_ok = !nac->IsReadFailed();
+                        if (!ifindex_ok)
                         {
                             // Binding the routes to a bogus interface index
                             // and marking the adapter as restored would lose
-                            // its routes for good: leave it unrestored so the
-                            // retry loop above revisits it
+                            // its routes for good: leave the routes pending
+                            // so the retry loop above revisits the adapter -
+                            // the IP settings are applied below regardless
                             LogReport(S_OK, L"Cannot read the interface index "
-                                     L"of mac=%ws, retrying in the next attempt",
+                                     L"of mac=%ws, retrying the routes in "
+                                     L"the next attempt",
                                      mac.c_str());
-                            break;
                         }
                     }
-                    if (ApplyAdapterConfig(adapters[i]))
+                    if (!adapters[i].ip_settings_applied)
                     {
-                        // Route restoration retries independently of
-                        // the adapter loop above, which only covers the
-                        // adapter not being re-enumerated yet: once the
-                        // adapter is matched, RestoreRoutes re-attempts
-                        // only the routes that are still missing, with
-                        // a short delay between attempts, and reports
-                        // the failed ones per route
-                        RestoreRoutes(adapters[i], ifindex);
-
-                        for (size_t r = 0; r < adapters[i].routes.size(); r++)
-                        {
-                            m_routes_total++;
-                            if (adapters[i].routes[r].restored)
-                            {
-                                m_routes_restored++;
-                            }
-                            else
-                            {
-                                if (!m_failed_routes.empty())
-                                {
-                                    m_failed_routes += L", ";
-                                }
-                                m_failed_routes += adapters[i].routes[r].dst_prefix;
-                            }
-                        }
-                        restored.insert(i);
+                        ApplyAdapterConfig(adapters[i]);
+                        adapters[i].ip_settings_applied = true;
                     }
+                    if (!ifindex_ok)
+                    {
+                        break;
+                    }
+                    // Route restoration retries independently of
+                    // the adapter loop above, which only covers the
+                    // adapter not being re-enumerated yet: once the
+                    // adapter is matched, RestoreRoutes re-attempts
+                    // only the routes that are still missing, with
+                    // a short delay between attempts, and reports
+                    // the failed ones per route
+                    RestoreRoutes(adapters[i], ifindex);
+
+                    for (size_t r = 0; r < adapters[i].routes.size(); r++)
+                    {
+                        m_routes_total++;
+                        if (adapters[i].routes[r].restored)
+                        {
+                            m_routes_restored++;
+                        }
+                        else
+                        {
+                            if (!m_failed_routes.empty())
+                            {
+                                m_failed_routes += L", ";
+                            }
+                            m_failed_routes += adapters[i].routes[r].dst_prefix;
+                        }
+                    }
+                    restored.insert(i);
                     break;
                 }
             }

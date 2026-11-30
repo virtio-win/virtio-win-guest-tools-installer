@@ -145,6 +145,11 @@ struct AdapterConfig
     bool ip_filt_sec_en = false;
     bool dns_for_wins_res_en = false;
 
+    // Set once the IP configuration has been applied to the matched
+    // adapter: the restore attempts must not reapply it on every
+    // retry of an adapter whose routes are still pending
+    bool ip_settings_applied = false;
+
     unsigned int ip_conn_metr = 0;
     unsigned int index = 0;
 };
