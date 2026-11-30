@@ -31,7 +31,17 @@
 
 // A single-object Next() must not be able to block the custom action
 // forever: 60 seconds is far above a healthy enumeration step, and
-// only a hung WMI server ever hits it
+// only a hung WMI server ever hits it.
+//
+// Scope of this bound: it covers the enumerations only.  The
+// synchronous IWbemServices::ExecMethod calls (the IP configuration
+// and route creation methods) have no timeout parameter of their
+// own, so a hung WMI server can still block them; moving them to
+// semi-sync execution (IWbemCallResult with a timeout) is a larger
+// redesign than this change set.  Next() is the call that runs once
+// per enumerated object, which is where an unbounded wait multiplies
+// worst case the most; the accepted ExecMethod residual is recorded
+// here so that the invariant's scope stays explicit.
 static const DWORD ENUM_NEXT_TIMEOUT_MS = 60000;
 
 bool ManagementClass::m_bSecurity = false;
