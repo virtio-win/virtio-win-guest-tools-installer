@@ -1036,17 +1036,26 @@ bool ConfigRead::Run()
                 {
                     LogReport(S_OK, L"Restoring adapter mac=%ws (attempt %d)",
                              mac.c_str(), attempt);
-                    int ifindex = nac->GetIntProperty(IFINDEX);
-                    if (nac->IsReadFailed())
+                    // The interface index only anchors the routes: an
+                    // adapter without routes must still get its IP
+                    // settings applied when the index cannot be read
+                    // (RestoreRoutes ignores the index for an empty
+                    // route list, so 0 is a harmless placeholder)
+                    int ifindex = 0;
+                    if (!adapters[i].routes.empty())
                     {
-                        // Binding the routes to a bogus interface index
-                        // and marking the adapter as restored would lose
-                        // its routes for good: leave it unrestored so the
-                        // retry loop above revisits it
-                        LogReport(S_OK, L"Cannot read the interface index "
-                                 L"of mac=%ws, retrying in the next attempt",
-                                 mac.c_str());
-                        break;
+                        ifindex = nac->GetIntProperty(IFINDEX);
+                        if (nac->IsReadFailed())
+                        {
+                            // Binding the routes to a bogus interface index
+                            // and marking the adapter as restored would lose
+                            // its routes for good: leave it unrestored so the
+                            // retry loop above revisits it
+                            LogReport(S_OK, L"Cannot read the interface index "
+                                     L"of mac=%ws, retrying in the next attempt",
+                                     mac.c_str());
+                            break;
+                        }
                     }
                     if (ApplyAdapterConfig(adapters[i]))
                     {
