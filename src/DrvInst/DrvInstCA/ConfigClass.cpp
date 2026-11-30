@@ -467,7 +467,12 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
     std::wstring value = vector[2];
     std::vector<std::wstring> fields = SplitStringAsVector(vector[2], STRING_DELIM);
 
-    if ((fields.size() < 2) || (fields.size() > 3) || fields[0].empty())
+    // The writer always emits exactly three fields - prefix, next
+    // hop, metric - so a record with any other field count was not
+    // produced by it: damage or tampering, not a shorter variant of
+    // a valid record (a two-field record used to be accepted with
+    // the most-preferred metric 0 silently substituted)
+    if ((fields.size() != 3) || fields[0].empty())
     {
         LogReport(S_OK, L"Skipping a malformed route entry '%ws'", value.c_str());
         return false;
@@ -479,36 +484,33 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
 
     unsigned int metric = 0;
 
-    if (fields.size() == 3)
+    // An explicit metric must be a plain decimal number within
+    // the route provider's uint16 range (the writer only ever
+    // emits 0-65535, so anything else is damage or tampering):
+    // _wtoi("garbage") returns 0 and _wtoi("-1") casts to a huge
+    // unsigned value, and either would silently corrupt the
+    // restored route
+    const std::wstring& digits = fields[2];
+    // Leading zeros are skipped first so that the significant
+    // length can bound the conversion below: a digit run long
+    // enough to overflow _wtoi is out of the uint16 range anyway
+    const size_t start = digits.find_first_not_of(L'0');
+    const size_t significant = (start == std::wstring::npos) ?
+        0 : (digits.size() - start);
+    const bool numeric = !digits.empty() &&
+        (digits.find_first_not_of(L"0123456789") == std::wstring::npos);
+    // Five significant digits at most, so _wtoi cannot overflow
+    const int parsed = (numeric && (significant <= 5) &&
+        (start != std::wstring::npos)) ? _wtoi(digits.c_str() + start) : 0;
+
+    if (!numeric || (significant > 5) || (parsed > 65535))
     {
-        // An explicit metric must be a plain decimal number within
-        // the route provider's uint16 range (the writer only ever
-        // emits 0-65535, so anything else is damage or tampering):
-        // _wtoi("garbage") returns 0 and _wtoi("-1") casts to a huge
-        // unsigned value, and either would silently corrupt the
-        // restored route
-        const std::wstring& digits = fields[2];
-        // Leading zeros are skipped first so that the significant
-        // length can bound the conversion below: a digit run long
-        // enough to overflow _wtoi is out of the uint16 range anyway
-        const size_t start = digits.find_first_not_of(L'0');
-        const size_t significant = (start == std::wstring::npos) ?
-            0 : (digits.size() - start);
-        const bool numeric = !digits.empty() &&
-            (digits.find_first_not_of(L"0123456789") == std::wstring::npos);
-        // Five significant digits at most, so _wtoi cannot overflow
-        const int parsed = (numeric && (significant <= 5) &&
-            (start != std::wstring::npos)) ? _wtoi(digits.c_str() + start) : 0;
-
-        if (!numeric || (significant > 5) || (parsed > 65535))
-        {
-            LogReport(S_OK, L"Skipping a route entry with an invalid "
-                     L"metric '%ws'", value.c_str());
-            return false;
-        }
-
-        metric = (unsigned int)parsed;
+        LogReport(S_OK, L"Skipping a route entry with an invalid "
+                 L"metric '%ws'", value.c_str());
+        return false;
     }
+
+    metric = (unsigned int)parsed;
 
     rc.metric = metric;
 
@@ -580,6 +582,50 @@ bool ConfigRead::ProcessArrayOfStrings(std::vector<std::wstring>& vector)
     return false;
 }
 
+// The writer emits every record with a fixed variant type.  The
+// dispatch in ProcessParametesAsVector must not send a record to
+// the handler of another type: a Route entry typed VT_I4, for
+// example, would reach ProcessInteger, whose unknown-name fallback
+// drops it silently - indistinguishable from an unknown record -
+// instead of rejecting the malformed shape
+static bool RecordTypeMatches(const std::wstring& name, int type)
+{
+    static const struct
+    {
+        PCWSTR name;
+        int type;
+    } record_types[] = {
+        { MACADDR, VT_BSTR },
+        { DESCR, VT_BSTR },
+        { DNSDOM, VT_BSTR },
+        { DNSHOSTNAME, VT_BSTR },
+        { SRVSNAME, VT_BSTR },
+        { ROUTE, VT_BSTR },
+        { IPCONMET, VT_I4 },
+        { INDX, VT_I4 },
+        { DHCPEN, VT_BOOL },
+        { IPEN, VT_BOOL },
+        { IPFLTSECEN, VT_BOOL },
+        { DNSWINSRES, VT_BOOL },
+        { IPADDR, VT_ARRAY | VT_BSTR },
+        { IPSUBNET, VT_ARRAY | VT_BSTR },
+        { DEFIPGW, VT_ARRAY | VT_BSTR },
+        { DNSDMSUFSRCHORD, VT_ARRAY | VT_BSTR },
+        { DNSSRCHORD, VT_ARRAY | VT_BSTR },
+    };
+
+    for (const auto& record : record_types)
+    {
+        if (name == record.name)
+        {
+            return (type == record.type);
+        }
+    }
+    // Unknown names keep the pre-existing behavior: the handlers
+    // drop them through their own default branches
+    return true;
+}
+
 bool ConfigRead::ProcessParametesAsVector(std::vector<std::wstring>& vector)
 {
     assert(vector.size() == 3);
@@ -589,6 +635,17 @@ bool ConfigRead::ProcessParametesAsVector(std::vector<std::wstring>& vector)
         return res;
 
     int type = _wtoi(vector[1].c_str());
+
+    if (!RecordTypeMatches(vector[0], type))
+    {
+        // A known record name with a type the writer never emits
+        // for it is damage: reject the record instead of letting
+        // the dispatch below hand it to the handler of another
+        // type, which would drop it as unrecognized
+        LogReport(S_OK, L"Record %ws has an unexpected type %d",
+                 vector[0].c_str(), type);
+        return false;
+    }
 
     switch (type)
     {
