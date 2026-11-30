@@ -573,6 +573,7 @@ HRESULT Restore(const PCWSTR caData)
         data : data.substr(sep + 1);
 
     size_t start = 0;
+    bool present_but_unusable = false;
     while (start <= paths.size())
     {
         size_t end = paths.find(L'|', start);
@@ -638,6 +639,16 @@ HRESULT Restore(const PCWSTR caData)
             else
             {
                 LogReport(S_OK, L"%ws cannot open %ws", WFUNCTION, path.c_str());
+                // An absent file is a legitimate outcome - there is
+                // nothing to restore.  A file that exists but cannot
+                // be opened is damage: the settings are there and
+                // could not be read back, which must not end the
+                // restore as a success
+                if (GetFileAttributesW(path.c_str()) !=
+                    INVALID_FILE_ATTRIBUTES)
+                {
+                    present_but_unusable = true;
+                }
             }
             delete cfg;
             if (used)
@@ -651,6 +662,19 @@ HRESULT Restore(const PCWSTR caData)
             break;
         }
         start = end + 1;
+    }
+
+    if (present_but_unusable)
+    {
+        // A candidate exists but could not be opened, and nothing
+        // was restored from any candidate: keep the failure status
+        // so the upgrade does not complete green without the
+        // settings, with only a log line to show for it (this is
+        // the pre-upgrade-backup policy the unopenable-file path
+        // had before the candidate chain was introduced)
+        LogReport(S_OK, L"%ws a configuration file exists but cannot be "
+                 L"opened, and nothing was restored", WFUNCTION);
+        return E_FAIL;
     }
 
     LogReport(S_OK, L"%ws found no usable configuration file, "
