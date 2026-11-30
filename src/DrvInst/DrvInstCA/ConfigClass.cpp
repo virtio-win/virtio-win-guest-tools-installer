@@ -660,8 +660,8 @@ bool ConfigRead::ProcessParametesAsVector(std::vector<std::wstring>& vector)
 
     if (vector.size() != 3)
     {
-        LogReport(S_OK, L"Record has an unexpected field count %d",
-                 (int)vector.size());
+        LogReport(S_OK, L"Record %ws has an unexpected field count %d",
+                 vector[0].c_str(), (int)vector.size());
         return res;
     }
 
@@ -1275,7 +1275,8 @@ bool ConfigRead::Run()
             {
                 LogReport(S_OK, L"ERROR: routes of adapter mac=%ws svc=%ws "
                          L"not restored after %d attempts (the IP settings "
-                         L"were applied)",
+                         L"were applied; see the restoration summary for "
+                         L"their outcome)",
                          adapters[i].mac_addr.c_str(),
                          adapters[i].srvc_name.c_str(),
                          RESTORE_MAX_RETRIES);
