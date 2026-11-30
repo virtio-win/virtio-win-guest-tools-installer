@@ -117,6 +117,14 @@ UINT __stdcall GenerateUpgradeId(
     WcaLog(LOGMSG_STANDARD, "GenerateUpgradeId Initialized.");
 
     GUID guid;
+    // Deliberately must-succeed (the action table's Return="check"
+    // is the policy, not an accident): this action runs before any
+    // state change - before RemoveExistingProducts - so aborting
+    // here is lossless and retryable, while continuing without a
+    // usable upgrade id would weaken the provenance of the
+    // pre-upgrade backup and of the rollback validation for the
+    // rest of the run.  The triggers (CoCreateGuid or
+    // MsiSetPropertyW failing) are astronomically rare.
     hr = ::CoCreateGuid(&guid);
     ExitOnFailure(hr, "Failed to generate an upgrade id");
 
@@ -161,13 +169,36 @@ UINT __stdcall BackupConfig(
     // read the parameters from the properties directly. The backup
     // itself is best effort and must not fail the installation.
     hr = WcaGetProperty(L"VIO_UPGRADE_ID", &pszUpgradeId);
-    ExitOnFailure(hr, "Failed to get VIO_UPGRADE_ID");
+    if (FAILED(hr))
+    {
+        // A property read failure must not stop the upgrade (the CA
+        // row sets no continue-processing option, so an
+        // ExitOnFailure here would abort it before
+        // RemoveExistingProducts): log it, skip the backup and let
+        // the restore fall back to the legacy candidate
+        WcaLog(LOGMSG_STANDARD, "Failed to get VIO_UPGRADE_ID, skipping "
+            "the backup (error 0x%x)", hr);
+        hr = S_OK;
+        ExitFunction();
+    }
 
     hr = WcaGetProperty(L"INSTALLERDIR", &pszInstallDir);
-    ExitOnFailure(hr, "Failed to get INSTALLERDIR");
+    if (FAILED(hr))
+    {
+        WcaLog(LOGMSG_STANDARD, "Failed to get INSTALLERDIR, skipping "
+            "the backup (error 0x%x)", hr);
+        hr = S_OK;
+        ExitFunction();
+    }
 
     hr = WcaGetProperty(L"VIOPRECONFFILENAME", &pszFileName);
-    ExitOnFailure(hr, "Failed to get VIOPRECONFFILENAME");
+    if (FAILED(hr))
+    {
+        WcaLog(LOGMSG_STANDARD, "Failed to get VIOPRECONFFILENAME, skipping "
+            "the backup (error 0x%x)", hr);
+        hr = S_OK;
+        ExitFunction();
+    }
 
     if (pszInstallDir && *pszInstallDir && pszFileName && *pszFileName)
     {
@@ -177,7 +208,17 @@ UINT __stdcall BackupConfig(
         caData += pszFileName;
 
         hr = Save(caData.c_str(), true);
-        ExitOnFailure(hr, "Backup failed");
+        if (FAILED(hr))
+        {
+            // Defensive only: a best-effort save reports success even
+            // when it fails (the failure is logged inside).  If that
+            // contract ever changes, the backup still must not fail
+            // the installation - the old ExitOnFailure here was dead
+            // code that contradicted the policy comment above.
+            WcaLog(LOGMSG_STANDARD, "Backup failed (error 0x%x), "
+                "continuing", hr);
+            hr = S_OK;
+        }
     }
     else
     {
@@ -476,7 +517,12 @@ HRESULT Save(const PCWSTR caData, bool bestEffort)
     if (path.empty())
     {
         LogReport(S_OK, L"%ws empty configuration path", WFUNCTION);
-        return S_OK;
+        // The properties are authored non-empty, so this is
+        // practically unreachable - but the must-succeed caller (the
+        // deferred uninstall save) must not get a success for an
+        // empty path: that is the same inversion the best-effort
+        // split fixed for capture failures
+        return bestEffort ? S_OK : E_FAIL;
     }
 
     // Every attempt is staged: the capture is written to a temporary
