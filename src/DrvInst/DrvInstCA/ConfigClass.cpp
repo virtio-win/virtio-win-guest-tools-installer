@@ -709,6 +709,15 @@ static bool RecordTypeMatches(const std::wstring& name, int type)
     return false;
 }
 
+// The writer emits a record's variant type as a plain %d token.
+// Accept only the exact token: _wtoi accepts numeric prefixes
+// ("3junk" reads as 3), and a damaged token must not pass for the
+// type the writer emits
+static bool IsExactTypeToken(const std::wstring& token, int type)
+{
+    return (token == std::to_wstring(type));
+}
+
 bool ConfigRead::ProcessParametesAsVector(std::vector<std::wstring>& vector)
 {
     assert(vector.size() == 3);
@@ -729,9 +738,12 @@ bool ConfigRead::ProcessParametesAsVector(std::vector<std::wstring>& vector)
         // with a type it never emits for it, is damage: reject the
         // record instead of letting the dispatch below hand it to
         // the handler of another type, which would drop it as
-        // unrecognized
+        // unrecognized.  A shape failure is a parse failure like
+        // any other, so it feeds the same flag a malformed route
+        // record does
         LogReport(S_OK, L"Record %ws with type %d does not match any "
                  L"record the writer emits", vector[0].c_str(), type);
+        m_route_parse_failed = true;
         return false;
     }
 
@@ -1205,6 +1217,10 @@ bool ConfigRead::Run()
     bool has_header = false;
     bool complete = false;
     bool any_line = false;
+    // The writer closes every adapter block with its ServiceName
+    // record, so content that is still open when the completion
+    // marker arrives is a truncated capture
+    bool block_open = false;
 
     while (cf->ReadLine(line))
     {
@@ -1228,8 +1244,25 @@ bool ConfigRead::Run()
         if (first)
         {
             first = false;
-            if ((params.size() == 3) && (params[0] == UPGRADEID))
+            // Recognize the provenance header by its record NAME, not
+            // by its field count: a malformed UpgradeId record (e.g. a
+            // stale id with an extra field) used to fall through to
+            // the legacy record parsing, silently dropping the
+            // provenance check and applying the file as legacy
+            if (!params.empty() && (params[0] == UPGRADEID))
             {
+                // The writer emits the header as
+                // "UpgradeId<TAB>8<TAB>{guid}" (record name, VT_BSTR,
+                // value): any other shape of a record with this name
+                // is damage, and the candidate is rejected
+                if ((params.size() != 3) ||
+                    !IsExactTypeToken(params[1], VT_BSTR))
+                {
+                    LogReport(S_OK, L"The configuration file has a "
+                             L"malformed upgrade id header, skipping to "
+                             L"the next candidate file");
+                    return false;
+                }
                 if (params[2] != expected_upgrade_id)
                 {
                     LogReport(S_OK, L"The configuration was saved for a "
@@ -1242,27 +1275,51 @@ bool ConfigRead::Run()
             }
         }
 
+        if (complete)
+        {
+            // The completion marker is terminal: the writer emits
+            // nothing after it, so any record that follows - another
+            // marker included - is damage
+            LogReport(S_OK, L"Unexpected record after the completion "
+                     L"marker, skipping to the next candidate file");
+            return false;
+        }
+
         if (!params.empty() && (params[0] == COMPLETE))
         {
             // The writer emits the marker as "Complete<TAB>3<TAB>1"
             // (record name, VT_I4, value 1): accept it only in that
-            // exact shape, so that damaged content cannot pass for a
+            // exact shape - the type and value tokens must match
+            // exactly, since _wtoi accepts numeric prefixes like
+            // "3junk" - so that damaged content cannot pass for a
             // completed capture.  A malformed marker simply leaves
             // complete false, and the incomplete-capture check after
             // the record loop rejects the file
             if ((params.size() == 3) &&
-                (_wtoi(params[1].c_str()) == VT_I4) &&
-                (_wtoi(params[2].c_str()) == 1))
+                IsExactTypeToken(params[1], VT_I4) &&
+                (params[2] == L"1"))
             {
+                if (block_open)
+                {
+                    // An adapter block that was never closed by its
+                    // ServiceName record must not be certified
+                    // complete: the capture was cut short
+                    LogReport(S_OK, L"The configuration file has an "
+                             L"unfinished adapter block, skipping to "
+                             L"the next candidate file");
+                    return false;
+                }
                 complete = true;
             }
             continue;
         }
 
+        block_open = true;
         if (ProcessParametesAsVector(params) == true && params[0] == SRVSNAME)
         {
             adapters.push_back(cur);
             cur = AdapterConfig();
+            block_open = false;
         }
     }
 
@@ -1282,13 +1339,13 @@ bool ConfigRead::Run()
 
     if (has_header && m_route_parse_failed)
     {
-        // The writer never emits a record ProcessRoute rejects, so a
+        // The writer never emits a record the parsing rejects, so a
         // rejected record in a tagged file means damage: reject the
-        // candidate instead of restoring a subset of its routes, and
+        // candidate instead of restoring a subset of its content, and
         // let the fallback chain move on.  Untagged legacy files keep
         // the lenient behavior - the record is dropped and logged
         LogReport(S_OK, L"The configuration file contains a malformed "
-                 L"route record, skipping to the next candidate file");
+                 L"record, skipping to the next candidate file");
         return false;
     }
 

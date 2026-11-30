@@ -210,8 +210,9 @@ protected:
     // Sticky for the whole run: an IP configuration call failed;
     // matched-adapter and route counts cannot see such failures
     bool m_ip_config_failed = false;
-    // Sticky for the whole run: a ROUTE record failed to parse.  A
-    // tagged (UpgradeId) candidate is rejected wholesale, a legacy
-    // file only drops the record
+    // Sticky for the whole run: a record failed to parse - malformed
+    // route content, or a record shape (name/type combination) the
+    // writer never emits.  A tagged (UpgradeId) candidate is rejected
+    // wholesale, a legacy file only drops the record
     bool m_route_parse_failed = false;
 };
