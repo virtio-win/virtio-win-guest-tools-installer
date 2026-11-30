@@ -309,11 +309,23 @@ int ManagementClass::GetIntProperty(std::wstring const& propName)
         // The read failed or returned a type other than VT_I4:
         // the returned 0 is a default, not a real value
         m_bReadFailed = true;
+        // Log the actual cause: this branch is a read failure, not a
+        // null-object problem, and the generic message below would
+        // point whoever reads the log at the wrong thing
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
+        }
+        else
+        {
+            LogReport(S_OK, L"%ws %ws is not a VT_I4 value (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
+        }
+        return 0;
     }
-    else
-    {
-        m_bReadFailed = true;
-    }
+
+    m_bReadFailed = true;
     LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     return 0;
 }
