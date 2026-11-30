@@ -147,9 +147,14 @@ bool ConfigWrite::Run()
             {
                 // An unreadable service name must not read as
                 // "not netkvm": the adapter would be dropped from
-                // the capture silently while the capture looks
-                // complete.  Skip only this adapter, keep enumerating
-                // the rest, and log the loss at the point it happens.
+                // the capture while the file still looks complete,
+                // masking the fallback candidates.  With the
+                // completion marker in place the safe response is to
+                // fail the capture outright, exactly like an
+                // unreadable MAC address: the file is left without
+                // the marker, Save retries it, and on persistent
+                // failure the restore rejects it and the legacy
+                // fallback applies.
                 // Name the adapter as precisely as the reads allow -
                 // every other capture failure in this loop is
                 // attributed by MAC address or interface index, and
@@ -158,8 +163,8 @@ bool ConfigWrite::Run()
                 if (!nac->IsReadFailed())
                 {
                     LogReport(S_OK, L"Failed to read the service name of "
-                             L"mac=%ws, skipping it: its settings are "
-                             L"not saved", failed_mac.c_str());
+                             L"mac=%ws, failing the capture",
+                             failed_mac.c_str());
                 }
                 else
                 {
@@ -168,18 +173,18 @@ bool ConfigWrite::Run()
                     {
                         LogReport(S_OK, L"Failed to read the service name of "
                                  L"the adapter with the interface index %d, "
-                                 L"skipping it: its settings are not saved",
+                                 L"failing the capture",
                                  failed_ifindex);
                     }
                     else
                     {
                         LogReport(S_OK, L"Failed to read the service name of "
                                  L"an adapter whose MAC address and interface "
-                                 L"index are also unreadable, skipping it: "
-                                 L"its settings are not saved");
+                                 L"index are also unreadable, failing the "
+                                 L"capture");
                     }
                 }
-                continue;
+                return false;
             }
             if ((srvname.compare(NETKVM)) == 0)
             {
@@ -267,9 +272,23 @@ bool ConfigWrite::Run()
                 std::wstring mac_addr = nac->GetStringProperty(MACADDR);
                 if (nac->IsReadFailed())
                 {
-                    LogReport(S_OK, L"Failed to read the MAC address of "
-                             L"the adapter with the interface index %d",
-                             ifindex);
+                    // The interface index read above may have failed
+                    // too, in which case ifindex is the read-failure
+                    // default 0: never log it as the adapter's real
+                    // index, it would point whoever reads the log at
+                    // the wrong adapter
+                    if (ifindex_ok)
+                    {
+                        LogReport(S_OK, L"Failed to read the MAC address of "
+                                 L"the adapter with the interface index %d",
+                                 ifindex);
+                    }
+                    else
+                    {
+                        LogReport(S_OK, L"Failed to read the MAC address of "
+                                 L"an adapter whose interface index is also "
+                                 L"unreadable");
+                    }
                     return false;
                 }
 
