@@ -564,10 +564,13 @@ bool ConfigRead::EnableStatic(AdapterConfig const& cfg, bool ipv4)
                 if (nac->ExecMethod(pInInstClass, ENSTATIC_METHOD, &ret, true))
                 {
                     // Per the Win32_NetworkAdapterConfiguration
-                    // documentation, 0 and 1 mean success (1: a
-                    // reboot is required) and anything else is an
-                    // error
-                    if (ret > 1)
+                    // documentation, only 0 and 1 mean success (1: a
+                    // reboot is required).  The test must be exact:
+                    // WMI hands the uint32 return code over as a
+                    // signed VT_I4, so codes at or above 2^31 (e.g.
+                    // EnableStatic's 2147786788) arrive negative and
+                    // would pass a 'ret > 1' check as success
+                    if ((ret != 0) && (ret != 1))
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", ENSTATIC_METHOD, ret);
                     }
@@ -619,10 +622,13 @@ bool ConfigRead::SetDNSServer(AdapterConfig const& cfg)
                 if (nac->ExecMethod(pInInstClass, SETDNSSRCORD_METHOD, &ret, true))
                 {
                     // Per the Win32_NetworkAdapterConfiguration
-                    // documentation, 0 and 1 mean success (1: a
-                    // reboot is required) and anything else is an
-                    // error
-                    if (ret > 1)
+                    // documentation, only 0 and 1 mean success (1: a
+                    // reboot is required).  The test must be exact:
+                    // WMI hands the uint32 return code over as a
+                    // signed VT_I4, so codes at or above 2^31 (e.g.
+                    // EnableStatic's 2147786788) arrive negative and
+                    // would pass a 'ret > 1' check as success
+                    if ((ret != 0) && (ret != 1))
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", SETDNSSRCORD_METHOD, ret);
                     }
@@ -677,10 +683,13 @@ bool ConfigRead::EnableDNS(AdapterConfig const& cfg)
                 if (nac->ExecMethod(pInInstClass, ENDNS_METHOD, &ret, false))
                 {
                     // Per the Win32_NetworkAdapterConfiguration
-                    // documentation, 0 and 1 mean success (1: a
-                    // reboot is required) and anything else is an
-                    // error
-                    if (ret > 1)
+                    // documentation, only 0 and 1 mean success (1: a
+                    // reboot is required).  The test must be exact:
+                    // WMI hands the uint32 return code over as a
+                    // signed VT_I4, so codes at or above 2^31 (e.g.
+                    // EnableStatic's 2147786788) arrive negative and
+                    // would pass a 'ret > 1' check as success
+                    if ((ret != 0) && (ret != 1))
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", ENDNS_METHOD, ret);
                     }
@@ -733,10 +742,13 @@ bool ConfigRead::SetGateWays(AdapterConfig const& cfg, bool ipv4)
                 if (nac->ExecMethod(pInInstClass, SETGW_METHOD, &ret, true))
                 {
                     // Per the Win32_NetworkAdapterConfiguration
-                    // documentation, 0 and 1 mean success (1: a
-                    // reboot is required) and anything else is an
-                    // error
-                    if (ret > 1)
+                    // documentation, only 0 and 1 mean success (1: a
+                    // reboot is required).  The test must be exact:
+                    // WMI hands the uint32 return code over as a
+                    // signed VT_I4, so codes at or above 2^31 (e.g.
+                    // EnableStatic's 2147786788) arrive negative and
+                    // would pass a 'ret > 1' check as success
+                    if ((ret != 0) && (ret != 1))
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", SETGW_METHOD, ret);
                     }

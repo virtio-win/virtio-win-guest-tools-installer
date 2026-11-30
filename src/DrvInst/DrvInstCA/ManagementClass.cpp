@@ -431,9 +431,19 @@ bool ManagementClass::ExecMethod(CComPtr<IWbemClassObject> pInInstClass, std::ws
             return false;
         }
 
-        CComVariant ret_val;;
+        CComVariant ret_val;
         hr = pOutParams->Get(_bstr_t(RETVAL), 0,
             &ret_val, NULL, 0);
+        if (FAILED(hr) || (ret_val.vt != VT_I4))
+        {
+            // Without the return code the out-parameters say nothing
+            // about the outcome: a failed or ill-typed read leaves the
+            // variant empty, and its intVal (0) would be handed to the
+            // caller as a successful method execution
+            LogReport(hr, L"%ws failed to read %ws (vt %d)",
+                     WFUNCTION, RETVAL, ret_val.vt);
+            return false;
+        }
         *ret = ret_val.intVal;
         return true;
     }
