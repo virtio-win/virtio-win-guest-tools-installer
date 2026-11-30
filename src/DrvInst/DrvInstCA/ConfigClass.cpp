@@ -138,8 +138,21 @@ bool ConfigWrite::Run()
             std::wstring srvname = nac->GetStringProperty(SRVSNAME);
             if ((srvname.compare(NETKVM)) == 0)
             {
+                int ifindex = nac->GetIntProperty(IFINDEX);
+                if (nac->IsReadFailed())
+                {
+                    // The interface index is unknown, so the route lookup
+                    // below misses and the adapter is saved without its
+                    // routes: its IP configuration is more important, and
+                    // the collection retry above covers route-level
+                    // failures only. Log the loss instead of dropping it
+                    // silently.
+                    LogReport(S_OK, L"Failed to read the interface index "
+                             L"of mac=%ws, saving without routes",
+                             nac->GetStringProperty(MACADDR).c_str());
+                }
                 std::map<int, std::vector<RouteConfig> >::const_iterator it =
-                    routes.find(nac->GetIntProperty(IFINDEX));
+                    routes.find(ifindex);
                 bool hasRoutes = (it != routes.end() && !it->second.empty());
                 // IPEnabled is only set for IPv4-bound adapters, but
                 // IPv6-only adapters can still own static routes
@@ -902,6 +915,17 @@ bool ConfigRead::Run()
                     LogReport(S_OK, L"Restoring adapter mac=%ws (attempt %d)",
                              mac.c_str(), attempt);
                     int ifindex = nac->GetIntProperty(IFINDEX);
+                    if (nac->IsReadFailed())
+                    {
+                        // Binding the routes to a bogus interface index
+                        // and marking the adapter as restored would lose
+                        // its routes for good: leave it unrestored so the
+                        // retry loop above revisits it
+                        LogReport(S_OK, L"Cannot read the interface index "
+                                 L"of mac=%ws, retrying in the next attempt",
+                                 mac.c_str());
+                        break;
+                    }
                     if (ApplyAdapterConfig(adapters[i]))
                     {
                         // Route restoration retries independently of
