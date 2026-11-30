@@ -29,6 +29,11 @@
 #include "stdafx.h"
 #include "ManagementClass.h"
 
+// A single-object Next() must not be able to block the custom action
+// forever: 60 seconds is far above a healthy enumeration step, and
+// only a hung WMI server ever hits it
+static const DWORD ENUM_NEXT_TIMEOUT_MS = 60000;
+
 bool ManagementClass::m_bSecurity = false;
 
 ManagementClass::ManagementClass(std::wstring const& adr,
@@ -170,15 +175,19 @@ bool ManagementClass::MoveNext()
     {
         CComPtr<IWbemClassObject> pclsObj = nullptr;
         ULONG uReturn = 0;
-        HRESULT hr = m_pEnumerator->Next(WBEM_INFINITE, 1, &pclsObj, &uReturn);
-        if (FAILED(hr))
+        // WBEM_S_TIMEDOUT is a SUCCESS code with no object returned,
+        // so it needs an explicit check of its own: without one it
+        // would fall through to the uReturn == 0 branch below and be
+        // misread as the normal end of the enumeration
+        HRESULT hr = m_pEnumerator->Next(ENUM_NEXT_TIMEOUT_MS, 1, &pclsObj, &uReturn);
+        if (FAILED(hr) || (hr == WBEM_S_TIMEDOUT))
         {
-            // A failure from Next must be distinguishable from the
-            // normal end of the enumeration (WBEM_S_FALSE with no
-            // objects returned): a partial enumeration must not be
-            // mistaken for a completed one by the callers
+            // A failure or timeout from Next must be distinguishable
+            // from the normal end of the enumeration (WBEM_S_FALSE
+            // with no objects returned): a partial enumeration must
+            // not be mistaken for a completed one by the callers
             m_bEnumFailed = true;
-            LogReport(hr, L"Next failed");
+            LogReport(hr, L"Next failed or timed out");
             return false;
         }
         if (uReturn <= 0)
