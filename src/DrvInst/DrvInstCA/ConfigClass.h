@@ -159,6 +159,7 @@ public:
     size_t RoutesTotalCount() const { return m_routes_total; }
     size_t RoutesRestoredCount() const { return m_routes_restored; }
     const std::wstring& FailedRoutes() const { return m_failed_routes; }
+    bool IpConfigFailed() const { return m_ip_config_failed; }
 protected:
     enum SplitType
     {
@@ -190,4 +191,7 @@ protected:
     size_t m_routes_total = 0;
     size_t m_routes_restored = 0;
     std::wstring m_failed_routes;
+    // Sticky for the whole run: an IP configuration call failed;
+    // matched-adapter and route counts cannot see such failures
+    bool m_ip_config_failed = false;
 };

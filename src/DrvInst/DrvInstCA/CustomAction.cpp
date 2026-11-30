@@ -387,21 +387,33 @@ HRESULT Restore(const PCWSTR filename)
     if (cfg->Run())
     {
         if (cfg->RestoredCount() == cfg->AdapterCount() &&
-            cfg->RoutesRestoredCount() == cfg->RoutesTotalCount())
+            cfg->RoutesRestoredCount() == cfg->RoutesTotalCount() &&
+            !cfg->IpConfigFailed())
         {
             LogReport(S_OK, L"%ws restored the settings from %ws "
-                     L"(%d of %d adapter(s))", WFUNCTION, filename,
+                     L"(%d of %d adapter(s) matched)", WFUNCTION, filename,
                      (int)cfg->RestoredCount(), (int)cfg->AdapterCount());
         }
         else
         {
+            // The tail names what did not make it back: the missing
+            // routes and the IP settings that failed to reapply -
+            // unlike the counts, which only count matched adapters
+            std::wstring failed;
+            if (cfg->RoutesRestoredCount() < cfg->RoutesTotalCount())
+            {
+                failed = L", routes not restored: " + cfg->FailedRoutes();
+            }
+            if (cfg->IpConfigFailed())
+            {
+                failed += L", the IP configuration failed on one or more adapter(s)";
+            }
             LogReport(S_OK, L"%ws partially restored the settings from %ws "
-                     L"(%d of %d adapter(s), %d of %d route(s), "
-                     L"routes not restored: %ws)",
+                     L"(%d of %d adapter(s) matched, %d of %d route(s)%ws)",
                      WFUNCTION, filename,
                      (int)cfg->RestoredCount(), (int)cfg->AdapterCount(),
                      (int)cfg->RoutesRestoredCount(), (int)cfg->RoutesTotalCount(),
-                     cfg->FailedRoutes().c_str());
+                     failed.c_str());
         }
     }
     else

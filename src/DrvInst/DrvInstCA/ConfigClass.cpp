@@ -563,11 +563,22 @@ bool ConfigRead::EnableStatic(AdapterConfig const& cfg, bool ipv4)
                 int ret = 0;
                 if (nac->ExecMethod(pInInstClass, ENSTATIC_METHOD, &ret, true))
                 {
-                    if (ret > 0)
+                    // Per the Win32_NetworkAdapterConfiguration
+                    // documentation, 0 and 1 mean success (1: a
+                    // reboot is required) and anything else is an
+                    // error
+                    if (ret > 1)
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", ENSTATIC_METHOD, ret);
                     }
-                    result = true;
+                    else
+                    {
+                        if (ret == 1)
+                        {
+                            LogReport(S_OK, L"%ws method completed, a reboot is required", ENSTATIC_METHOD);
+                        }
+                        result = true;
+                    }
                 }
             }
             var1.vt = VT_EMPTY;
@@ -607,11 +618,22 @@ bool ConfigRead::SetDNSServer(AdapterConfig const& cfg)
                 int ret = 0;
                 if (nac->ExecMethod(pInInstClass, SETDNSSRCORD_METHOD, &ret, true))
                 {
-                    if (ret > 0)
+                    // Per the Win32_NetworkAdapterConfiguration
+                    // documentation, 0 and 1 mean success (1: a
+                    // reboot is required) and anything else is an
+                    // error
+                    if (ret > 1)
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", SETDNSSRCORD_METHOD, ret);
                     }
-                    result = true;
+                    else
+                    {
+                        if (ret == 1)
+                        {
+                            LogReport(S_OK, L"%ws method completed, a reboot is required", SETDNSSRCORD_METHOD);
+                        }
+                        result = true;
+                    }
                 }
             }
             var1.vt = VT_EMPTY;
@@ -654,11 +676,22 @@ bool ConfigRead::EnableDNS(AdapterConfig const& cfg)
                 int ret = 0;
                 if (nac->ExecMethod(pInInstClass, ENDNS_METHOD, &ret, false))
                 {
-                    if (ret > 0)
+                    // Per the Win32_NetworkAdapterConfiguration
+                    // documentation, 0 and 1 mean success (1: a
+                    // reboot is required) and anything else is an
+                    // error
+                    if (ret > 1)
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", ENDNS_METHOD, ret);
                     }
-                    result = true;
+                    else
+                    {
+                        if (ret == 1)
+                        {
+                            LogReport(S_OK, L"%ws method completed, a reboot is required", ENDNS_METHOD);
+                        }
+                        result = true;
+                    }
                 }
             }
             var3.vt = VT_EMPTY;
@@ -699,11 +732,22 @@ bool ConfigRead::SetGateWays(AdapterConfig const& cfg, bool ipv4)
                 int ret = 0;
                 if (nac->ExecMethod(pInInstClass, SETGW_METHOD, &ret, true))
                 {
-                    if (ret > 0)
+                    // Per the Win32_NetworkAdapterConfiguration
+                    // documentation, 0 and 1 mean success (1: a
+                    // reboot is required) and anything else is an
+                    // error
+                    if (ret > 1)
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", SETGW_METHOD, ret);
                     }
-                    result = true;
+                    else
+                    {
+                        if (ret == 1)
+                        {
+                            LogReport(S_OK, L"%ws method completed, a reboot is required", SETGW_METHOD);
+                        }
+                        result = true;
+                    }
                 }
             }
             var1.vt = VT_EMPTY;
@@ -719,23 +763,55 @@ bool ConfigRead::SetGateWays(AdapterConfig const& cfg, bool ipv4)
 
 bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
 {
+    // A failed call is logged and the restore proceeds: returning
+    // false here would also skip the routes of this adapter (the
+    // return value is a pre-existing contract). The flag keeps the
+    // failure visible to the restoration summary, which the
+    // matched-adapter count alone cannot be
+    bool bOK = true;
+
     if (!cfg.ipv4_addr.empty() && !EnableStatic(cfg, true))
+    {
+        bOK = false;
         LogReport(S_OK, L"EnableStatic IPv4 failed");
+    }
 
     if (!cfg.ipv6_addr.empty() && !EnableStatic(cfg, false))
+    {
+        bOK = false;
         LogReport(S_OK, L"EnableStatic IPv6 failed");
+    }
 
     if (!cfg.dns_serv_srch_ord.empty() && !SetDNSServer(cfg))
+    {
+        bOK = false;
         LogReport(S_OK, L"SetDNSServer failed");
+    }
 
     if (!cfg.ipv4_def_gw.empty() && !SetGateWays(cfg, true))
+    {
+        bOK = false;
         LogReport(S_OK, L"SetGateWays IPv4 failed");
+    }
 
     if (!cfg.ipv6_def_gw.empty() && !SetGateWays(cfg, false))
+    {
+        bOK = false;
         LogReport(S_OK, L"SetGateWays IPv6 failed");
+    }
 
     if (!cfg.dns_serv_srch_ord.empty() && !cfg.dns_dom_suff_srch_ord.empty() && !EnableDNS(cfg))
+    {
+        bOK = false;
         LogReport(S_OK, L"EnableDNS failed");
+    }
+
+    // Sticky for the whole run: a successful adapter later on must
+    // not clear an earlier failure
+    if (!bOK)
+    {
+        m_ip_config_failed = true;
+    }
 
     return true;
 }
