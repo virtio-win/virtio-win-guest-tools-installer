@@ -29,14 +29,22 @@
 #include "stdafx.h"
 #include "ManagementClass.h"
 
+// A single-object Next() must not be able to block the custom action
+// forever: 60 seconds is far above a healthy enumeration step, and
+// only a hung WMI server ever hits it
+static const DWORD ENUM_NEXT_TIMEOUT_MS = 60000;
+
 bool ManagementClass::m_bSecurity = false;
 
-ManagementClass::ManagementClass(std::wstring const& adr)
+ManagementClass::ManagementClass(std::wstring const& adr,
+    std::wstring const& ns)
 {
     m_wmiClass = adr;
+    m_wmiNamespace = ns;
     m_pLoc = nullptr;
     m_pEnumerator = nullptr;
     m_pclsObj = nullptr;
+    m_bEnumFailed = false;
 }
 
 ManagementClass::~ManagementClass()
@@ -44,7 +52,7 @@ ManagementClass::~ManagementClass()
 
 }
 
-bool ManagementClass::GetInstances()
+bool ManagementClass::Connect()
 {
     HRESULT hr;
 
@@ -52,6 +60,7 @@ bool ManagementClass::GetInstances()
     m_pEnumerator.Release();
     m_pSvc.Release();
     m_pLoc.Release();
+    m_bEnumFailed = false;
 
     if (m_bSecurity == false)
     {
@@ -89,7 +98,7 @@ bool ManagementClass::GetInstances()
     }
 
     hr = m_pLoc->ConnectServer(
-        _bstr_t(L"ROOT\\CIMV2"),
+        _bstr_t(m_wmiNamespace.c_str()),
         NULL,
         NULL,
         NULL,
@@ -119,6 +128,18 @@ bool ManagementClass::GetInstances()
     if (FAILED(hr))
     {
         LogReport(hr, L"CoSetProxyBlanket failed");
+        return false;
+    }
+
+    return true;
+}
+
+bool ManagementClass::GetInstances()
+{
+    HRESULT hr;
+
+    if (!Connect())
+    {
         return false;
     }
 
@@ -154,26 +175,43 @@ bool ManagementClass::MoveNext()
     {
         CComPtr<IWbemClassObject> pclsObj = nullptr;
         ULONG uReturn = 0;
-        HRESULT hr = m_pEnumerator->Next(WBEM_INFINITE, 1, &pclsObj, &uReturn);
+        // WBEM_S_TIMEDOUT is a SUCCESS code with no object returned,
+        // so it needs an explicit check of its own: without one it
+        // would fall through to the uReturn == 0 branch below and be
+        // misread as the normal end of the enumeration
+        HRESULT hr = m_pEnumerator->Next(ENUM_NEXT_TIMEOUT_MS, 1, &pclsObj, &uReturn);
+        if (FAILED(hr) || (hr == WBEM_S_TIMEDOUT))
+        {
+            // A failure or timeout from Next must be distinguishable
+            // from the normal end of the enumeration (WBEM_S_FALSE
+            // with no objects returned): a partial enumeration must
+            // not be mistaken for a completed one by the callers
+            m_bEnumFailed = true;
+            LogReport(hr, L"Next failed or timed out");
+            return false;
+        }
         if (uReturn <= 0)
         {
             return false;
         }
-        if (SUCCEEDED(hr))
-        {
-            m_pclsObj = pclsObj;
-            return true;
-        }
-        LogReport(hr, L"Next failed");
-        return false;
+        m_pclsObj = pclsObj;
+        return true;
     }
     LogReport(S_OK, L"%ws m_pEnumerator = NULL", WFUNCTION);
     return false;
 }
 
+bool ManagementClass::IsEnumFailed()
+{
+    return m_bEnumFailed;
+}
+
 std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)
 {
     std::wstring data;
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
     if (m_pclsObj != NULL)
     {
         CComVariant var_val;
@@ -182,15 +220,21 @@ std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)
         hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
         if (FAILED(hr))
         {
+            m_bReadFailed = true;
             LogReport(hr, L"GetStringProperty failed");
         }
         else if (var_val.vt == VT_BSTR)
         {
             data = var_val.bstrVal;
         }
+        else
+        {
+            m_bReadFailed = true;
+        }
     }
     else
     {
+        m_bReadFailed = true;
         LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     }
     return data;
@@ -258,6 +302,9 @@ bool ManagementClass::GetBoolProperty(std::wstring const& propName)
 
 int ManagementClass::GetIntProperty(std::wstring const& propName)
 {
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
     if (m_pclsObj != NULL)
     {
         CComVariant var_val;
@@ -266,9 +313,28 @@ int ManagementClass::GetIntProperty(std::wstring const& propName)
         hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
         if (SUCCEEDED(hr) && (var_val.vt == VT_I4))
         {
-            return var_val.iVal;;
+            return var_val.lVal;
         }
+        // The read failed or returned a type other than VT_I4:
+        // the returned 0 is a default, not a real value
+        m_bReadFailed = true;
+        // Log the actual cause: this branch is a read failure, not a
+        // null-object problem, and the generic message below would
+        // point whoever reads the log at the wrong thing
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
+        }
+        else
+        {
+            LogReport(S_OK, L"%ws %ws is not a VT_I4 value (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
+        }
+        return 0;
     }
+
+    m_bReadFailed = true;
     LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     return 0;
 }
@@ -346,7 +412,18 @@ bool ManagementClass::Put(CComPtr<IWbemClassObject> pInInstClass, std::wstring c
 
 bool ManagementClass::ExecMethod(CComPtr<IWbemClassObject> pInInstClass, std::wstring const& methodName, int* ret, bool adapter)
 {
-    if (m_pclsObj != NULL)
+    if (m_pSvc == NULL)
+    {
+        LogReport(S_OK, L"%ws m_pSvc = NULL", WFUNCTION);
+        return false;
+    }
+
+    if (adapter && (m_pclsObj == NULL))
+    {
+        LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
+        return false;
+    }
+
     {
         HRESULT hr;
         CComPtr<IWbemClassObject> pOutParams = nullptr;
@@ -375,10 +452,33 @@ bool ManagementClass::ExecMethod(CComPtr<IWbemClassObject> pInInstClass, std::ws
             return false;
         }
 
-        CComVariant ret_val;;
+        CComVariant ret_val;
         hr = pOutParams->Get(_bstr_t(RETVAL), 0,
             &ret_val, NULL, 0);
-        *ret = ret_val.intVal;
+        if (FAILED(hr) ||
+            (ret_val.vt != VT_I4 && ret_val.vt != VT_NULL && ret_val.vt != VT_EMPTY))
+        {
+            // A failed or ill-typed read leaves the variant empty,
+            // and its intVal (0) would be handed to the caller as a
+            // successful method execution
+            LogReport(hr, L"%ws failed to read %ws (vt %d)",
+                     WFUNCTION, RETVAL, ret_val.vt);
+            return false;
+        }
+        if (ret_val.vt == VT_I4)
+        {
+            *ret = ret_val.intVal;
+        }
+        else
+        {
+            // A null or empty ReturnValue means the method reported
+            // no return code, not a failure: MSFT_NetRoute::Create,
+            // used by the route restoration, returns a null variant
+            // for a route it just created, while its failures surface
+            // as ExecMethod errors. Treat the missing code as 0 -
+            // the outcome the callers already associate with success
+            *ret = 0;
+        }
         return true;
     }
     return false;

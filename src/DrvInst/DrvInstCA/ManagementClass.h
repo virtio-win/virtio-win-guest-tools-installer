@@ -34,11 +34,14 @@ const PCWSTR RETVAL = _TEXT("ReturnValue");
 class ManagementClass
 {
 public:
-    ManagementClass(std::wstring const& adr);
+    ManagementClass(std::wstring const& adr,
+        std::wstring const& ns = std::wstring(L"ROOT\\CIMV2"));
     ~ManagementClass();
 
+    bool Connect();
     bool GetInstances();
     bool MoveNext();
+    bool IsEnumFailed();
     std::wstring GetStringProperty(std::wstring const& propName);
     bool GetBoolProperty(std::wstring const& propName);
     int GetIntProperty(std::wstring const& propName);
@@ -49,12 +52,17 @@ public:
     bool Put(CComPtr<IWbemClassObject> pInInstClass, std::wstring const& propName, CComVariant* var);
     bool ExecMethod(CComPtr<IWbemClassObject> pInInstClass, std::wstring const& methodName, int* ret, bool adapter = true);
 
+    bool IsReadFailed() const { return m_bReadFailed; }
+
 protected:
     std::wstring m_wmiClass;
+    std::wstring m_wmiNamespace;
     CComPtr<IWbemLocator> m_pLoc;
     CComPtr<IEnumWbemClassObject> m_pEnumerator;
     CComPtr<IWbemServices> m_pSvc;
     CComPtr<IWbemClassObject> m_pclsObj;
+    bool m_bEnumFailed;
+    bool m_bReadFailed = false;
     static bool m_bSecurity;
 };
 
