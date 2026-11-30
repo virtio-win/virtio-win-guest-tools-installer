@@ -42,6 +42,17 @@ const UINT COST_DRIVER_EXCEPTION = 200000;
 // during the capture would otherwise lose the routes for this upgrade
 static const int CAPTURE_ATTEMPTS = 3;
 static const DWORD CAPTURE_RETRY_DELAY_MS = 1000;
+// The ladder above multiplies the bounded waits inside a single
+// capture attempt (the route collection retries its enumeration,
+// and every Next() is bounded): without a total budget, a hung WMI
+// server turns three attempts into more than ten minutes inside
+// BackupConfig - an immediate action that blocks the execute-script
+// generation - and equally inside the deferred uninstall save.  The
+// budget only gates the delay between attempts, so a started
+// attempt is never interrupted: the worst case is one full attempt
+// plus the budget, and transient failures, whose attempts take
+// milliseconds, always get all of their retries.
+static const DWORD CAPTURE_RETRY_BUDGET_MS = 60000;
 
 
 static HRESULT Save(const PCWSTR caData, bool bestEffort);
@@ -534,6 +545,7 @@ HRESULT Save(const PCWSTR caData, bool bestEffort)
     // without the Complete marker, so the target itself is only ever
     // replaced by a capture that flushed cleanly
     std::wstring tmp = path + L".tmp";
+    const DWORD started = GetTickCount();
 
     for (int attempt = 1; attempt <= CAPTURE_ATTEMPTS; attempt++)
     {
@@ -565,6 +577,13 @@ HRESULT Save(const PCWSTR caData, bool bestEffort)
 
         if (attempt < CAPTURE_ATTEMPTS)
         {
+            if (GetTickCount() - started > CAPTURE_RETRY_BUDGET_MS)
+            {
+                LogReport(S_OK, L"%ws capture retry budget of %lu ms "
+                         L"exhausted after attempt %d of %d", WFUNCTION,
+                         CAPTURE_RETRY_BUDGET_MS, attempt, CAPTURE_ATTEMPTS);
+                break;
+            }
             Sleep(CAPTURE_RETRY_DELAY_MS);
         }
     }
