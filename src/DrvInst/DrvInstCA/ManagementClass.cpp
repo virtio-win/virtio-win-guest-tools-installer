@@ -221,7 +221,11 @@ std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)
         if (FAILED(hr))
         {
             m_bReadFailed = true;
-            LogReport(hr, L"GetStringProperty failed");
+            // Name the property and the real error source, so that a
+            // failed read can be told apart from a legitimately empty
+            // string when triaging a lost setting
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
         }
         else if (var_val.vt == VT_BSTR)
         {
@@ -230,6 +234,10 @@ std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)
         else
         {
             m_bReadFailed = true;
+            // Same treatment as the HRESULT branch above: without
+            // this line the wrong-type failure is completely silent
+            LogReport(S_OK, L"%ws %ws is not a VT_BSTR value (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
         }
     }
     else
@@ -250,7 +258,11 @@ std::wstring ManagementClass::GetSafeArrayProperty(std::wstring const& propName)
         HRESULT hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
         if (FAILED(hr))
         {
-            LogReport(hr, L"GetSafeArrayProperty failed");
+            // Name the property: the callers serialize several array
+            // properties, and the returned empty string must be
+            // attributable when a setting goes missing
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
         }
         else if (var_val.vt == (VT_ARRAY | VT_BSTR))
         {
@@ -273,6 +285,19 @@ std::wstring ManagementClass::GetSafeArrayProperty(std::wstring const& propName)
                 }
                 SafeArrayUnaccessData(var_val.parray);
             }
+            else
+            {
+                LogReport(hr, L"%ws cannot access the array of %ws",
+                         WFUNCTION, propName.c_str());
+            }
+        }
+        else if ((var_val.vt != VT_NULL) && (var_val.vt != VT_EMPTY))
+        {
+            // A null or empty variant is a legitimately unset
+            // setting (e.g. no default gateway), not a failure;
+            // any other type cannot be read as a string array
+            LogReport(S_OK, L"%ws %ws is not a string array (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
         }
     }
     else
@@ -284,6 +309,9 @@ std::wstring ManagementClass::GetSafeArrayProperty(std::wstring const& propName)
 
 bool ManagementClass::GetBoolProperty(std::wstring const& propName)
 {
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
     if (m_pclsObj != NULL)
     {
         CComVariant var_val;
@@ -295,7 +323,28 @@ bool ManagementClass::GetBoolProperty(std::wstring const& propName)
             return (var_val.boolVal == VARIANT_TRUE);
         }
 
+        // The read failed or returned a type other than VT_BOOL:
+        // the returned false is a default, not a real value, and a
+        // caller that feeds it into a filter decision would read a
+        // failed read as "disabled"
+        m_bReadFailed = true;
+        // Log the actual cause: this branch is a read failure, not a
+        // null-object problem, and the generic message below would
+        // point whoever reads the log at the wrong thing
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
+        }
+        else
+        {
+            LogReport(S_OK, L"%ws %ws is not a VT_BOOL value (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
+        }
+        return false;
     }
+
+    m_bReadFailed = true;
     LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     return false;
 }
