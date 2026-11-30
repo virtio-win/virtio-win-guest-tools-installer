@@ -271,9 +271,11 @@ bool ConfigWrite::Run()
 
         // WriteLine failures are not propagated, so verify the stream
         // before declaring success: a write or flush error (e.g. a
-        // full disk) must fail the capture so that Save reports it,
-        // instead of trusting a truncated file
-        if (fflush(cf->GetHandle()) != 0 || ferror(cf->GetHandle()))
+        // full disk, or a record that could not even be formatted)
+        // must fail the capture so that Save reports it, instead of
+        // trusting a truncated file
+        if (cf->WriteFailed() ||
+            fflush(cf->GetHandle()) != 0 || ferror(cf->GetHandle()))
         {
             LogReport(S_OK, L"Failed to write the configuration file");
             return false;

@@ -48,7 +48,10 @@ bool ConfigFile::Open(bool read)
     errno_t err = _wfopen_s(&fileHandle, fileName.c_str(), readMode ? L"r" : L"w");
     if (err != 0)
     {
-        LogReport(S_OK, L"_wfopen_s failed with errno %d", err);
+        // CRT call: the reason is the errno, not GetLastError, and
+        // the log must name the file it could not open
+        LogReport(S_OK, L"_wfopen_s failed with errno %d opening %ws",
+                 err, fileName.c_str());
         return false;
     }
     return true;
@@ -60,8 +63,10 @@ bool ConfigFile::Close()
     {
         if(fclose(fileHandle) < 0)
         {
-            DWORD Err = GetLastError();
-            LogReport(S_OK, L"fclose failed err = %d :  %s", Err, GetErrorString(Err));
+            // CRT call: the reason is the errno, not GetLastError, and
+            // the log must name the file it could not close
+            LogReport(S_OK, L"fclose failed with errno %d closing %ws",
+                     errno, fileName.c_str());
             return false;
         }
         fileHandle = nullptr;
@@ -104,13 +109,26 @@ bool ConfigFile::WriteLine(wchar_t const* const fmt, ...)
         wchar_t wcstr[1024];
         va_list list;
         va_start(list, fmt);
-        vswprintf(wcstr, 1024, fmt, list);
+        int formatted = vswprintf(wcstr, 1024, fmt, list);
         va_end(list);
 
-        if (_ftprintf(fileHandle, wcstr) < 0)
+        if (formatted < 0)
         {
-            DWORD Err = GetLastError();
-            LogReport(S_OK, L"_ftprintf failed err = %d :  %s", Err, GetErrorString(Err));
+            // vswprintf leaves the buffer unterminated on failure,
+            // so it must not be written or logged as-is: treat the
+            // record as failed here, like a failed write below
+            LogReport(S_OK, L"vswprintf failed with errno %d writing to %ws",
+                     errno, fileName.c_str());
+            m_write_failed = true;
+            res = false;
+        }
+        else if (_ftprintf(fileHandle, wcstr) < 0)
+        {
+            // CRT call: the reason is the errno, not GetLastError, and
+            // the log must name the file and the record it was writing
+            LogReport(S_OK, L"_ftprintf failed with errno %d writing "
+                     L"'%ws' to %ws", errno, wcstr, fileName.c_str());
+            m_write_failed = true;
             res = false;
         }
     }

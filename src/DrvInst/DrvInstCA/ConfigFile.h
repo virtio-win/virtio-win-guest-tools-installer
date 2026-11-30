@@ -39,9 +39,14 @@ public:
     bool WriteLine(wchar_t const* const _Format, ...);
     bool Close();
     FILE* GetHandle() { return fileHandle; }
+    // True when a WriteLine failed: the stream-level flush check
+    // cannot see a record that never reached the stream (e.g. a
+    // record too long for the format buffer)
+    bool WriteFailed() const { return m_write_failed; }
 private:
     FILE* fileHandle;
     std::wstring fileName;
     wchar_t error_buf[ERR_BUF_SIZE];
     bool readMode;
+    bool m_write_failed = false;
 };
