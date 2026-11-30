@@ -44,7 +44,7 @@ static const int CAPTURE_ATTEMPTS = 3;
 static const DWORD CAPTURE_RETRY_DELAY_MS = 1000;
 
 
-static HRESULT Save(const PCWSTR filename);
+static HRESULT Save(const PCWSTR caData, bool bestEffort);
 static HRESULT Restore(const PCWSTR filename);
 static HRESULT Install(const PCWSTR filename, bool* bReboorNeeded);
 static HRESULT Uninstall(const PCWSTR filename, bool* bReboorNeeded);
@@ -66,7 +66,10 @@ UINT __stdcall SaveSettings(
     ExitOnFailure(hr, "Failed to get Custom Action Data.");
     WcaLog(LOGMSG_STANDARD, "Custom Action Data = '%ws'.", pszCustomActionData);
 
-    hr = Save(pszCustomActionData);
+    // Not best effort: this is the deferred save of the uninstall
+    // path, whose file is the only carrier of the settings across
+    // the product removal, so a persistent failure must reach MSI
+    hr = Save(pszCustomActionData, false);
     ExitOnFailure(hr, "Custom action failed");
 
 LExit:
@@ -173,7 +176,7 @@ UINT __stdcall BackupConfig(
         caData += pszInstallDir;
         caData += pszFileName;
 
-        hr = Save(caData.c_str());
+        hr = Save(caData.c_str(), true);
         ExitOnFailure(hr, "Backup failed");
     }
     else
@@ -455,7 +458,7 @@ extern "C" BOOL WINAPI DllMain(
     return TRUE;
 }
 
-HRESULT Save(const PCWSTR caData)
+HRESULT Save(const PCWSTR caData, bool bestEffort)
 {
     // The custom action data format is "GUID|path", where GUID is the
     // identifier of the current upgrade run, recorded in the file
@@ -506,10 +509,21 @@ HRESULT Save(const PCWSTR caData)
         }
     }
 
-    LogReport(S_OK, L"%ws configuration capture failed after %d attempts, "
-             L"continuing without a backup", WFUNCTION, CAPTURE_ATTEMPTS);
-    // Best effort: a failed backup must not fail the installation
-    return S_OK;
+    if (bestEffort)
+    {
+        LogReport(S_OK, L"%ws configuration capture failed after %d attempts, "
+                 L"continuing without a backup", WFUNCTION, CAPTURE_ATTEMPTS);
+        // Best effort: a failed backup must not fail the installation
+        return S_OK;
+    }
+
+    // The deferred save runs while the old product is being removed,
+    // and its file is the only carrier of the settings across the
+    // removal: report the failure to MSI, exactly like the legacy
+    // save did before the capture paths were unified
+    LogReport(S_OK, L"%ws configuration capture failed after %d attempts",
+             WFUNCTION, CAPTURE_ATTEMPTS);
+    return E_FAIL;
 }
 
 HRESULT Restore(const PCWSTR caData)
