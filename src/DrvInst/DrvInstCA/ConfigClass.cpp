@@ -255,7 +255,25 @@ bool ConfigWrite::Run()
 
                 LogReport(S_OK, L"srvname = %ws", srvname.c_str());
 
-                cf->WriteLine(STRING_FORMAT, MACADDR, VT_BSTR, nac->GetStringProperty(MACADDR).c_str());
+                // The MAC address is the key the restore matches
+                // adapters by.  A block written with an unreadable
+                // (empty) MAC can never match any adapter, yet the
+                // capture would still complete and the file would
+                // mask the fallback candidates, so fail the capture
+                // before the block is written: the file is left
+                // without the Complete marker, Save retries it, and
+                // on persistent failure the restore rejects the file
+                // and the legacy fallback applies
+                std::wstring mac_addr = nac->GetStringProperty(MACADDR);
+                if (nac->IsReadFailed())
+                {
+                    LogReport(S_OK, L"Failed to read the MAC address of "
+                             L"the adapter with the interface index %d",
+                             ifindex);
+                    return false;
+                }
+
+                cf->WriteLine(STRING_FORMAT, MACADDR, VT_BSTR, mac_addr.c_str());
 
                 if (bStaticIP)
                 {
