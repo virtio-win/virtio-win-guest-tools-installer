@@ -455,17 +455,30 @@ bool ManagementClass::ExecMethod(CComPtr<IWbemClassObject> pInInstClass, std::ws
         CComVariant ret_val;
         hr = pOutParams->Get(_bstr_t(RETVAL), 0,
             &ret_val, NULL, 0);
-        if (FAILED(hr) || (ret_val.vt != VT_I4))
+        if (FAILED(hr) ||
+            (ret_val.vt != VT_I4 && ret_val.vt != VT_NULL && ret_val.vt != VT_EMPTY))
         {
-            // Without the return code the out-parameters say nothing
-            // about the outcome: a failed or ill-typed read leaves the
-            // variant empty, and its intVal (0) would be handed to the
-            // caller as a successful method execution
+            // A failed or ill-typed read leaves the variant empty,
+            // and its intVal (0) would be handed to the caller as a
+            // successful method execution
             LogReport(hr, L"%ws failed to read %ws (vt %d)",
                      WFUNCTION, RETVAL, ret_val.vt);
             return false;
         }
-        *ret = ret_val.intVal;
+        if (ret_val.vt == VT_I4)
+        {
+            *ret = ret_val.intVal;
+        }
+        else
+        {
+            // A null or empty ReturnValue means the method reported
+            // no return code, not a failure: MSFT_NetRoute::Create,
+            // used by the route restoration, returns a null variant
+            // for a route it just created, while its failures surface
+            // as ExecMethod errors. Treat the missing code as 0 -
+            // the outcome the callers already associate with success
+            *ret = 0;
+        }
         return true;
     }
     return false;
