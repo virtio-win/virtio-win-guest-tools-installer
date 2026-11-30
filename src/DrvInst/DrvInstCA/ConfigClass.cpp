@@ -207,7 +207,7 @@ bool ConfigWrite::Run()
 
         // WriteLine failures are not propagated, so verify the stream
         // before declaring success: a write or flush error (e.g. a
-        // full disk) must fail the capture so that Save retries it
+        // full disk) must fail the capture so that Save reports it,
         // instead of trusting a truncated file
         if (fflush(cf->GetHandle()) != 0 || ferror(cf->GetHandle()))
         {
