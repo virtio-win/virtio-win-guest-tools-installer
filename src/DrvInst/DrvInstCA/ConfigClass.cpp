@@ -470,6 +470,21 @@ static std::pair<std::wstring, std::wstring> MakeRouteMatchKey(
     return std::make_pair(dst, nh);
 }
 
+// One log line per route that reaches the configuration file, with
+// the store class the record is written with.  Shared by the two
+// paths a route can leave CollectStaticRoutes on: the classification
+// pass of a successful collection, and the partial set of a failed
+// final attempt (whose caller keeps the routes, under the persistent
+// default of the flag) - without the second call site those routes
+// would reach the file with no per-route line at all, and a degraded
+// capture could not be triaged from the log
+static void LogCollectedRoute(const RouteConfig& rc, int ifindex)
+{
+    LogReport(S_OK, L"Found a static route %ws via %ws (metric %d) on interface %d%ws",
+             rc.dst_prefix.c_str(), rc.next_hop.c_str(), rc.metric, ifindex,
+             rc.persistent ? L"" : L" (active store only)");
+}
+
 bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& routes)
 {
     ManagementClass netroute(NETROUTE_CLASS, NETROUTE_NAMESPACE);
@@ -541,6 +556,19 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
     {
         LogReport(S_OK, L"Route collection incomplete after a partial "
                  L"enumeration or a failed property read");
+        // The caller keeps this attempt's partial collection (its
+        // routes still reach the file, unclassified and therefore
+        // persistent), and the classification pass below is not
+        // reached on this path: log every route that reaches the
+        // file from here instead
+        for (std::map<int, std::vector<RouteConfig> >::iterator it = routes.begin();
+             it != routes.end(); ++it)
+        {
+            for (size_t i = 0; i < it->second.size(); i++)
+            {
+                LogCollectedRoute(it->second[i], it->first);
+            }
+        }
         return false;
     }
 
@@ -644,9 +672,7 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
                     MakeRouteMatchKey(rc.dst_prefix, rc.next_hop)) !=
                     persistent_routes.end());
             }
-            LogReport(S_OK, L"Found a static route %ws via %ws (metric %d) on interface %d%ws",
-                     rc.dst_prefix.c_str(), rc.next_hop.c_str(), rc.metric, it->first,
-                     rc.persistent ? L"" : L" (active store only)");
+            LogCollectedRoute(rc, it->first);
         }
     }
 
