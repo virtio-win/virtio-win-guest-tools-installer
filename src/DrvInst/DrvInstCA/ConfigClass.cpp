@@ -296,19 +296,82 @@ bool ConfigWrite::Run()
 
                 if (bStaticIP)
                 {
+                    // Read every array property the restore re-applies
+                    // before any of the block is written: an
+                    // unreadable value is unknown state, not empty
+                    // state.  The empty string the getter returns on a
+                    // failed read is byte-identical to the record of a
+                    // genuinely unset setting (e.g. no default
+                    // gateway), so a block written from it would
+                    // restore an adapter without its static address or
+                    // DNS servers while the file still claims a
+                    // complete capture - the empty address then skips
+                    // EnableStatic at restore and the static IP is
+                    // silently lost.  Fail the capture instead, exactly
+                    // like an unreadable MAC address or service name:
+                    // the block is not written, the file is left
+                    // without the Complete marker, Save retries it,
+                    // and on persistent failure the restore rejects
+                    // the file so the legacy fallback applies.  A
+                    // property that is genuinely unset does NOT fail
+                    // the capture: the array getter flags failed
+                    // reads only, never a null or empty variant.
+                    //
+                    // The remaining reads of this block are
+                    // deliberately not gated on their read status:
+                    // Description, Index, IPConnectionMetric,
+                    // IPFilterSecurityEnabled and
+                    // DNSEnabledForWINSResolution are never re-applied
+                    // by the restore, so a substituted value cannot
+                    // change machine state, and DNSHostName/DNSDomain
+                    // cannot be told apart from a genuinely unset
+                    // value by the string getter (a NULL variant fails
+                    // its type check), whose empty restored value is
+                    // what a machine without them produces anyway -
+                    // each failed read is still logged by its getter,
+                    // with the property named.
+                    std::wstring ip_addrs = nac->GetSafeArrayProperty(IPADDR);
+                    const bool ip_addrs_ok = !nac->IsReadFailed();
+                    std::wstring ip_subnets = nac->GetSafeArrayProperty(IPSUBNET);
+                    const bool ip_subnets_ok = !nac->IsReadFailed();
+                    std::wstring def_gws = nac->GetSafeArrayProperty(DEFIPGW);
+                    const bool def_gws_ok = !nac->IsReadFailed();
+                    std::wstring dns_suffixes = nac->GetSafeArrayProperty(DNSDMSUFSRCHORD);
+                    const bool dns_suffixes_ok = !nac->IsReadFailed();
+                    std::wstring dns_servers = nac->GetSafeArrayProperty(DNSSRCHORD);
+                    const bool dns_servers_ok = !nac->IsReadFailed();
+
+                    if (!ip_addrs_ok || !ip_subnets_ok || !def_gws_ok ||
+                        !dns_suffixes_ok || !dns_servers_ok)
+                    {
+                        // The getters already logged their own failure
+                        // line with the property name and the error;
+                        // this one attributes the failed capture to
+                        // the adapter the property belongs to
+                        LogReport(S_OK, L"Failed to read the %ws of "
+                                 L"mac=%ws, failing the capture",
+                                 (!ip_addrs_ok ? IPADDR :
+                                  !ip_subnets_ok ? IPSUBNET :
+                                  !def_gws_ok ? DEFIPGW :
+                                  !dns_suffixes_ok ? DNSDMSUFSRCHORD :
+                                  DNSSRCHORD),
+                                 mac_addr.c_str());
+                        return false;
+                    }
+
                     cf->WriteLine(STRING_FORMAT, DESCR, VT_BSTR, nac->GetStringProperty(DESCR).c_str());
 //                    cf->WriteLine(INTEGER_FORMAT, DHCPEN, VT_BOOL, nac->GetBoolProperty(DHCPEN));
-                    cf->WriteLine(STRING_FORMAT, IPADDR, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(IPADDR).c_str());
-                    cf->WriteLine(STRING_FORMAT, IPSUBNET, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(IPSUBNET).c_str());
+                    cf->WriteLine(STRING_FORMAT, IPADDR, VT_ARRAY | VT_BSTR, ip_addrs.c_str());
+                    cf->WriteLine(STRING_FORMAT, IPSUBNET, VT_ARRAY | VT_BSTR, ip_subnets.c_str());
                     cf->WriteLine(INTEGER_FORMAT, IPCONMET, VT_I4, nac->GetIntProperty(IPCONMET));
                     cf->WriteLine(STRING_FORMAT, DNSDOM, VT_BSTR, nac->GetStringProperty(DNSDOM).c_str());
 //                    cf->WriteLine(INTEGER_FORMAT, IPEN, VT_BOOL, nac->GetBoolProperty(IPEN));
-                    cf->WriteLine(STRING_FORMAT, DEFIPGW, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(DEFIPGW).c_str());
+                    cf->WriteLine(STRING_FORMAT, DEFIPGW, VT_ARRAY | VT_BSTR, def_gws.c_str());
                     cf->WriteLine(INTEGER_FORMAT, IPFLTSECEN, VT_BOOL, nac->GetBoolProperty(IPFLTSECEN));
-                    cf->WriteLine(STRING_FORMAT, DNSDMSUFSRCHORD, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(DNSDMSUFSRCHORD).c_str());
+                    cf->WriteLine(STRING_FORMAT, DNSDMSUFSRCHORD, VT_ARRAY | VT_BSTR, dns_suffixes.c_str());
                     cf->WriteLine(STRING_FORMAT, DNSHOSTNAME, VT_BSTR, nac->GetStringProperty(DNSHOSTNAME).c_str());
                     cf->WriteLine(INTEGER_FORMAT, DNSWINSRES, VT_BOOL, nac->GetBoolProperty(DNSWINSRES));
-                    cf->WriteLine(STRING_FORMAT, DNSSRCHORD, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(DNSSRCHORD).c_str());
+                    cf->WriteLine(STRING_FORMAT, DNSSRCHORD, VT_ARRAY | VT_BSTR, dns_servers.c_str());
                     cf->WriteLine(INTEGER_FORMAT, INDX, VT_I4, nac->GetIntProperty(INDX));
                 }
 

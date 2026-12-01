@@ -261,13 +261,16 @@ std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)
 std::wstring ManagementClass::GetSafeArrayProperty(std::wstring const& propName)
 {
     std::wstring data;
-
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
     if (m_pclsObj != NULL)
     {
         CComVariant var_val;
         HRESULT hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
         if (FAILED(hr))
         {
+            m_bReadFailed = true;
             // Name the property: the callers serialize several array
             // properties, and the returned empty string must be
             // attributable when a setting goes missing
@@ -281,22 +284,34 @@ std::wstring ManagementClass::GetSafeArrayProperty(std::wstring const& propName)
             if (SUCCEEDED(hr))
             {
                 long loBnd, upBnd;
-                SafeArrayGetLBound(var_val.parray, 1, &loBnd);
-                SafeArrayGetUBound(var_val.parray, 1, &upBnd);
-
-                long cnt = upBnd - loBnd;
-                for (int i = 0; i <= cnt; ++i)
+                // Both bound queries must succeed: a failed one
+                // leaves its output uninitialized, and looping
+                // between garbage bounds would read past the array
+                // (or skip it) while looking like a normal read
+                if (FAILED(SafeArrayGetLBound(var_val.parray, 1, &loBnd)) ||
+                    FAILED(SafeArrayGetUBound(var_val.parray, 1, &upBnd)))
                 {
-                    BSTR lVal = (BSTR)pVals[i];
-                    data += (lVal);
-                    if (i != cnt) {
-                        data += L",";
+                    m_bReadFailed = true;
+                    LogReport(S_OK, L"%ws cannot read the bounds of %ws",
+                             WFUNCTION, propName.c_str());
+                }
+                else
+                {
+                    long cnt = upBnd - loBnd;
+                    for (int i = 0; i <= cnt; ++i)
+                    {
+                        BSTR lVal = (BSTR)pVals[i];
+                        data += (lVal);
+                        if (i != cnt) {
+                            data += L",";
+                        }
                     }
                 }
                 SafeArrayUnaccessData(var_val.parray);
             }
             else
             {
+                m_bReadFailed = true;
                 LogReport(hr, L"%ws cannot access the array of %ws",
                          WFUNCTION, propName.c_str());
             }
@@ -306,12 +321,14 @@ std::wstring ManagementClass::GetSafeArrayProperty(std::wstring const& propName)
             // A null or empty variant is a legitimately unset
             // setting (e.g. no default gateway), not a failure;
             // any other type cannot be read as a string array
+            m_bReadFailed = true;
             LogReport(S_OK, L"%ws %ws is not a string array (vt %d)",
                      WFUNCTION, propName.c_str(), var_val.vt);
         }
     }
     else
     {
+        m_bReadFailed = true;
         LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     }
     return data;
