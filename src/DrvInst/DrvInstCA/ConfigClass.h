@@ -80,8 +80,17 @@ const PCWSTR ROUTE = _TEXT("Route");
 // Route records are 'prefix,nexthop[,metric[,store]]'.  The optional
 // 4th field is the store marker and is only ever written for routes
 // that were captured from the active store alone; records without it
-// (everything written by earlier versions) are persistent, so the
-// old format stays valid for both older readers and older writers.
+// (everything written by earlier versions) are persistent, so files
+// written by older versions keep their meaning for this reader, and
+// a 3-field record round-trips in both directions.  The reverse
+// direction is asymmetric, deliberately: an older reader drops a
+// 4-field record of an untagged legacy file, but its exact
+// record-shape validation rejects a tagged candidate that carries
+// one as a whole - downgrading to such a build loses the pre-upgrade
+// backup's restoration when it holds active-only routes (the legacy
+// fallback may be unreachable under a custom INSTALLERDIR).  That is
+// accepted over the alternative of restoring active-only routes as
+// persistent, which changes machine state.
 const PCWSTR ROUTE_ACTIVE_FLAG = _TEXT("a");
 
 const PCWSTR NETROUTE_CLASS = _TEXT("MSFT_NetRoute");

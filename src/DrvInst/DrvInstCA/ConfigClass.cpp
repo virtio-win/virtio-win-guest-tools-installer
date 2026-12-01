@@ -29,6 +29,7 @@
 #include "stdafx.h"
 #include "ConfigClass.h"
 #include <set>
+#include <cwctype>
 
 static const int RESTORE_MAX_RETRIES = 5;
 static const DWORD RESTORE_RETRY_DELAY_MS = 3000;
@@ -311,8 +312,9 @@ bool ConfigWrite::Run()
                     // like an unreadable MAC address or service name:
                     // the block is not written, the file is left
                     // without the Complete marker, Save retries it,
-                    // and on persistent failure the restore rejects
-                    // the file so the legacy fallback applies.  A
+                    // and on persistent failure Save discards the
+                    // staged file, so no tagged candidate is ever
+                    // published and the legacy fallback applies.  A
                     // property that is genuinely unset does NOT fail
                     // the capture: the array getter flags failed
                     // reads only, never a null or empty variant.
@@ -436,76 +438,40 @@ bool ConfigWrite::Run()
     return false;
 }
 
+// The match key of the persistent-store lookup below: the prefix
+// and the next hop, lowercased and with the on-link next-hop forms
+// collapsed to a single token.  The active view and the persistent
+// store are two views served by the same provider, and they are not
+// guaranteed to spell an on-link route the same way - an empty next
+// hop, 0.0.0.0 and :: all designate one - or an IPv6 prefix with the
+// same case; a raw string comparison would then misclassify a
+// persistent on-link route as active-only and restore it without its
+// reboot-surviving store.  Collapsing the forms cannot collide two
+// different routes: a literal 0.0.0.0/:: next hop is on-link by
+// definition, and the prefix, not the next hop, keeps the families
+// apart.
+static std::pair<std::wstring, std::wstring> MakeRouteMatchKey(
+    const std::wstring& dst_prefix, const std::wstring& next_hop)
+{
+    std::wstring dst = dst_prefix;
+    std::wstring nh = next_hop;
+    for (size_t i = 0; i < dst.size(); ++i)
+    {
+        dst[i] = towlower(dst[i]);
+    }
+    for (size_t i = 0; i < nh.size(); ++i)
+    {
+        nh[i] = towlower(nh[i]);
+    }
+    if (nh.empty() || (nh == L"0.0.0.0") || (nh == L"::"))
+    {
+        nh = L"on-link";
+    }
+    return std::make_pair(dst, nh);
+}
+
 bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& routes)
 {
-    // The persistent-store view, needed to tell persistent routes
-    // apart from active-only ones: every instance the default
-    // (active) view serves reports the active store, so store
-    // membership can only come from a second, PolicyStore-scoped
-    // enumeration.  The persistent entries carry an empty or 'any'
-    // (65535) protocol and may have no interface binding at all
-    // ('route add -p' without 'if' persists unbound routes), so the
-    // only stable match key is the prefix and next hop pair.
-    //
-    // This enumeration is best-effort by design: when it fails, the
-    // routes are still collected and saved, but all of them are
-    // marked persistent - the historical behavior, which promotes
-    // active-only routes to persistent on restore - because the
-    // alternative (marking them active-only on a guess) would lose
-    // them at the next reboot.  Losing the distinction is recoverable,
-    // losing the routes is not.
-    std::set<std::pair<std::wstring, std::wstring> > persistent_routes;
-    bool persistent_known = false;
-    {
-        ManagementClass persistent(NETROUTE_CLASS, NETROUTE_NAMESPACE);
-
-        // No WHERE clause in this query: combined with the PolicyStore
-        // context the provider returns instances without their
-        // properties, so the store is enumerated in full instead
-        // (it only holds manually added routes and stays small)
-        if (!persistent.GetInstances(POLICY_STORE_PERSISTENT))
-        {
-            LogReport(S_OK, L"Cannot enumerate the persistent route store, "
-                     L"all captured routes will be restored as persistent");
-        }
-        else
-        {
-            bool persistent_read_failed = false;
-
-            while (persistent.MoveNext())
-            {
-                std::wstring dst = persistent.GetStringProperty(DSTPREFIX);
-                bool dst_ok = !persistent.IsReadFailed();
-                std::wstring nh = persistent.GetStringProperty(NEXTHOP);
-                bool nh_ok = !persistent.IsReadFailed();
-
-                if (!dst_ok || !nh_ok)
-                {
-                    LogReport(S_OK, L"Skipping a persistent route entry "
-                             L"with unreadable properties");
-                    persistent_read_failed = true;
-                    continue;
-                }
-
-                if (!dst.empty())
-                {
-                    persistent_routes.insert(std::make_pair(dst, nh));
-                }
-            }
-
-            if (persistent.IsEnumFailed() || persistent_read_failed)
-            {
-                LogReport(S_OK, L"The persistent route store enumeration "
-                         L"was incomplete, all captured routes will be "
-                         L"restored as persistent");
-            }
-            else
-            {
-                persistent_known = true;
-            }
-        }
-    }
-
     ManagementClass netroute(NETROUTE_CLASS, NETROUTE_NAMESPACE);
 
     if (!netroute.GetInstances())
@@ -567,17 +533,8 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
         }
 
         rc.metric = (unsigned int)metric;
-        // A route is persistent exactly when the persistent view holds
-        // a matching entry; an unreadable persistent view degrades to
-        // persistent for every route (see above)
-        rc.persistent = !persistent_known ||
-            (persistent_routes.find(std::make_pair(rc.dst_prefix, rc.next_hop)) !=
-                persistent_routes.end());
         routes[ifindex].push_back(rc);
         ++total;
-        LogReport(S_OK, L"Found a static route %ws via %ws (metric %d) on interface %d%ws",
-                 rc.dst_prefix.c_str(), rc.next_hop.c_str(), rc.metric, ifindex,
-                 rc.persistent ? L"" : L" (active store only)");
     }
 
     if (netroute.IsEnumFailed() || read_failed)
@@ -585,6 +542,112 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
         LogReport(S_OK, L"Route collection incomplete after a partial "
                  L"enumeration or a failed property read");
         return false;
+    }
+
+    // The persistent-store view, needed to tell persistent routes
+    // apart from active-only ones: every instance the default
+    // (active) view serves reports the active store, so store
+    // membership can only come from a second, PolicyStore-scoped
+    // enumeration.  The persistent entries carry an empty or 'any'
+    // (65535) protocol and may have no interface binding at all
+    // ('route add -p' without 'if' persists unbound routes), so the
+    // only stable match key is the prefix and next hop pair.
+    //
+    // The snapshot is taken after the active enumeration, not before
+    // it: the two queries are not atomic, and their order decides
+    // which mid-capture change a misclassification needs.  With the
+    // snapshot first, a 'route add -p' in the window between the
+    // queries leaves the route present in the active view but
+    // missing from the snapshot - it would be classified active-only
+    // and lost at the reboot the upgrade itself requires.  With the
+    // snapshot last, the same misclassification needs a persistent
+    // route to be removed inside the window instead, and a route
+    // whose persistent entry is gone is not expected to survive the
+    // next reboot either: the misclassification then matches the
+    // machine's trajectory instead of defeating it.
+    //
+    // This enumeration is best-effort by design: when it fails, the
+    // routes are still collected and saved, but all of them are
+    // marked persistent - the historical behavior, which promotes
+    // active-only routes to persistent on restore - because the
+    // alternative (marking them active-only on a guess) would lose
+    // them at the next reboot.  Losing the distinction is recoverable,
+    // losing the routes is not.
+    std::set<std::pair<std::wstring, std::wstring> > persistent_routes;
+    bool persistent_known = false;
+    {
+        ManagementClass persistent(NETROUTE_CLASS, NETROUTE_NAMESPACE);
+
+        // No WHERE clause in this query: combined with the PolicyStore
+        // context the provider returns instances without their
+        // properties, so the store is enumerated in full instead
+        // (it only holds manually added routes and stays small)
+        if (!persistent.GetInstances(POLICY_STORE_PERSISTENT))
+        {
+            LogReport(S_OK, L"Cannot enumerate the persistent route store, "
+                     L"all captured routes will be restored as persistent");
+        }
+        else
+        {
+            bool persistent_read_failed = false;
+
+            while (persistent.MoveNext())
+            {
+                std::wstring dst = persistent.GetStringProperty(DSTPREFIX);
+                bool dst_ok = !persistent.IsReadFailed();
+                std::wstring nh = persistent.GetStringProperty(NEXTHOP);
+                bool nh_ok = !persistent.IsReadFailed();
+
+                if (!dst_ok || !nh_ok)
+                {
+                    LogReport(S_OK, L"Skipping a persistent route entry "
+                             L"with unreadable properties");
+                    persistent_read_failed = true;
+                    continue;
+                }
+
+                if (!dst.empty())
+                {
+                    persistent_routes.insert(
+                        MakeRouteMatchKey(dst, nh));
+                }
+            }
+
+            if (persistent.IsEnumFailed() || persistent_read_failed)
+            {
+                LogReport(S_OK, L"The persistent route store enumeration "
+                         L"was incomplete, all captured routes will be "
+                         L"restored as persistent");
+            }
+            else
+            {
+                persistent_known = true;
+            }
+        }
+    }
+
+    // Classification pass: a route is persistent exactly when the
+    // persistent view holds a matching entry; an unreadable
+    // persistent view degrades to persistent for every route (the
+    // default of the flag).  The per-route log lives here, after the
+    // classification, so that the store class it reports is the one
+    // the record is written with
+    for (std::map<int, std::vector<RouteConfig> >::iterator it = routes.begin();
+         it != routes.end(); ++it)
+    {
+        for (size_t i = 0; i < it->second.size(); i++)
+        {
+            RouteConfig& rc = it->second[i];
+            if (persistent_known)
+            {
+                rc.persistent = (persistent_routes.find(
+                    MakeRouteMatchKey(rc.dst_prefix, rc.next_hop)) !=
+                    persistent_routes.end());
+            }
+            LogReport(S_OK, L"Found a static route %ws via %ws (metric %d) on interface %d%ws",
+                     rc.dst_prefix.c_str(), rc.next_hop.c_str(), rc.metric, it->first,
+                     rc.persistent ? L"" : L" (active store only)");
+        }
     }
 
     LogReport(S_OK, L"Collected %d static route(s)", total);

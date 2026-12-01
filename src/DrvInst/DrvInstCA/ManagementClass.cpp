@@ -445,6 +445,9 @@ int ManagementClass::GetIntProperty(std::wstring const& propName)
 
 long ManagementClass::GetLongProperty(std::wstring const& propName)
 {
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
     if (m_pclsObj != NULL)
     {
         CComVariant var_val;
@@ -453,9 +456,28 @@ long ManagementClass::GetLongProperty(std::wstring const& propName)
         hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
         if (SUCCEEDED(hr) && (var_val.vt == VT_I8))
         {
-            return var_val.lVal;
+            return var_val.llVal;
         }
+        // The read failed or returned a type other than VT_I8:
+        // the returned 0 is a default, not a real value
+        m_bReadFailed = true;
+        // Log the actual cause: this branch is a read failure, not a
+        // null-object problem, and the generic message below would
+        // point whoever reads the log at the wrong thing
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
+        }
+        else
+        {
+            LogReport(S_OK, L"%ws %ws is not a VT_I8 value (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
+        }
+        return 0;
     }
+
+    m_bReadFailed = true;
     LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     return 0;
 }
