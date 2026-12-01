@@ -1104,6 +1104,13 @@ bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
     // return value is a pre-existing contract). The flag keeps the
     // failure visible to the restoration summary, which the
     // matched-adapter count alone cannot be
+    //
+    // The per-call flag is cleared at the start of every invocation,
+    // unlike the sticky one: it tells the retry logic in Run()
+    // whether this application succeeded, so a failed application
+    // does not mark the adapter's IP settings applied and the next
+    // attempt applies them again
+    m_ip_config_failed_last_call = false;
     bool bOK = true;
 
     if (!cfg.ipv4_addr.empty() && !EnableStatic(cfg, true))
@@ -1147,6 +1154,7 @@ bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
     if (!bOK)
     {
         m_ip_config_failed = true;
+        m_ip_config_failed_last_call = true;
     }
 
     return true;
@@ -1457,9 +1465,10 @@ bool ConfigRead::Run()
                     // for an empty route list, so 0 is a harmless
                     // placeholder), and the IP configuration is
                     // applied as soon as the adapter is matched -
-                    // once, because a pending adapter is revisited by
-                    // every attempt and must not get its IP
-                    // configuration reapplied each time
+                    // once it succeeds, because a pending adapter is
+                    // revisited by every attempt and a successful
+                    // application must not be repeated, while a
+                    // failed one is retried until it does
                     int ifindex = 0;
                     bool ifindex_ok = true;
                     if (!adapters[i].routes.empty())
@@ -1482,7 +1491,30 @@ bool ConfigRead::Run()
                     if (!adapters[i].ip_settings_applied)
                     {
                         ApplyAdapterConfig(adapters[i]);
-                        adapters[i].ip_settings_applied = true;
+                        // Applied only when this application actually
+                        // succeeded: a failed one must not mark the
+                        // settings applied, or every later attempt
+                        // would skip re-applying them and the failure
+                        // of the first attempt would lose the IP
+                        // configuration for good.  Re-applying the
+                        // same settings on a retry is harmless.  The
+                        // sticky m_ip_config_failed is not consulted
+                        // here on purpose - a transient failure that
+                        // a retry repairs must still show in the
+                        // final summary
+                        adapters[i].ip_settings_applied =
+                            !m_ip_config_failed_last_call;
+                    }
+                    if (!adapters[i].ip_settings_applied)
+                    {
+                        // The application failed on this attempt:
+                        // leave the whole adapter pending, routes
+                        // included - an adapter whose static address
+                        // is not back yet is not done, and the route
+                        // restoration runs once this succeeds (it
+                        // retries internally, so no route work is
+                        // lost by waiting)
+                        break;
                     }
                     if (!ifindex_ok)
                     {
