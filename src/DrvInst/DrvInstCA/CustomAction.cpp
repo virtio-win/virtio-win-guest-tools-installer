@@ -708,9 +708,23 @@ HRESULT Restore(const PCWSTR caData)
                 // nothing to restore.  A file that exists but cannot
                 // be opened is damage: the settings are there and
                 // could not be read back, which must not end the
-                // restore as a success
-                if (GetFileAttributesW(path.c_str()) !=
-                    INVALID_FILE_ATTRIBUTES)
+                // restore as a success.  The presence probe below
+                // must itself discriminate: only ERROR_FILE_NOT_FOUND
+                // and ERROR_PATH_NOT_FOUND establish that no candidate
+                // exists at this path; any other failure of the probe
+                // (access denied, a sharing violation, a corrupt
+                // directory) means a file is there that could not even
+                // be queried - present but unusable, exactly like the
+                // open failure above it.  Treating those as absence
+                // let an unreadable backup end the restore with a
+                // success that restored nothing.
+                const DWORD attrs = GetFileAttributesW(path.c_str());
+                // Captured immediately after the probe, before any
+                // other call can clobber it
+                const DWORD probe_err = GetLastError();
+                if ((attrs != INVALID_FILE_ATTRIBUTES) ||
+                    ((probe_err != ERROR_FILE_NOT_FOUND) &&
+                     (probe_err != ERROR_PATH_NOT_FOUND)))
                 {
                     present_but_unusable = true;
                 }
