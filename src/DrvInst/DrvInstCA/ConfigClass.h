@@ -250,8 +250,9 @@ protected:
     bool m_ip_config_failed = false;
     // Per invocation of ApplyAdapterConfig, unlike the sticky flag
     // above: tells the restore retry loop whether THIS application
-    // succeeded, so a failed one is retried on the next attempt
-    // while the run-level summary semantics stay unchanged
+    // succeeded, so a failed one is retried while the adapter is
+    // still pending for its routes, while the run-level summary
+    // semantics stay unchanged
     bool m_ip_config_failed_last_call = false;
     // Sticky for the whole run: a record failed to parse - malformed
     // route content, a wrong field count, or a record shape (name

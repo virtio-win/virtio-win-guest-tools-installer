@@ -1337,17 +1337,20 @@ bool ConfigRead::SetGateWays(AdapterConfig const& cfg, bool ipv4)
 
 bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
 {
-    // A failed call is logged and the restore proceeds: returning
-    // false here would also skip the routes of this adapter (the
-    // return value is a pre-existing contract). The flag keeps the
-    // failure visible to the restoration summary, which the
-    // matched-adapter count alone cannot be
+    // A failed call is logged and the restore proceeds - the routes
+    // of the adapter are restored regardless of the IP outcome, so
+    // the return value must stay true (a pre-existing contract, and
+    // the coupling it would create is exactly what the restore loop
+    // must not have). The flag keeps the failure visible to the
+    // restoration summary, which the matched-adapter count alone
+    // cannot be
     //
     // The per-call flag is cleared at the start of every invocation,
     // unlike the sticky one: it tells the retry logic in Run()
     // whether this application succeeded, so a failed application
-    // does not mark the adapter's IP settings applied and the next
-    // attempt applies them again
+    // does not mark the adapter's IP settings applied and a later
+    // attempt of an adapter that is still pending applies them
+    // again
     m_ip_config_failed_last_call = false;
     bool bOK = true;
 
@@ -1775,7 +1778,10 @@ bool ConfigRead::Run()
                     // once it succeeds, because a pending adapter is
                     // revisited by every attempt and a successful
                     // application must not be repeated, while a
-                    // failed one is retried until it does
+                    // failed one is retried on those visits.  The
+                    // converse must never hold: the routes below are
+                    // not gated by the IP outcome, so an IP failure
+                    // costs the IP settings alone, never the routes
                     int ifindex = 0;
                     bool ifindex_ok = true;
                     if (!adapters[i].routes.empty())
@@ -1800,9 +1806,10 @@ bool ConfigRead::Run()
                         ApplyAdapterConfig(adapters[i]);
                         // Applied only when this application actually
                         // succeeded: a failed one must not mark the
-                        // settings applied, or every later attempt
-                        // would skip re-applying them and the failure
-                        // of the first attempt would lose the IP
+                        // settings applied, or a later attempt of a
+                        // still-pending adapter would skip
+                        // re-applying them and the failure of the
+                        // first attempt would lose the IP
                         // configuration for good.  Re-applying the
                         // same settings on a retry is harmless.  The
                         // sticky m_ip_config_failed is not consulted
@@ -1811,17 +1818,6 @@ bool ConfigRead::Run()
                         // final summary
                         adapters[i].ip_settings_applied =
                             !m_ip_config_failed_last_call;
-                    }
-                    if (!adapters[i].ip_settings_applied)
-                    {
-                        // The application failed on this attempt:
-                        // leave the whole adapter pending, routes
-                        // included - an adapter whose static address
-                        // is not back yet is not done, and the route
-                        // restoration runs once this succeeds (it
-                        // retries internally, so no route work is
-                        // lost by waiting)
-                        break;
                     }
                     if (!ifindex_ok)
                     {
@@ -1833,7 +1829,14 @@ bool ConfigRead::Run()
                     // adapter is matched, RestoreRoutes re-attempts
                     // only the routes that are still missing, with
                     // a short delay between attempts, and reports
-                    // the failed ones per route
+                    // the failed ones per route.  It runs regardless
+                    // of the IP outcome above: the two are separate
+                    // halves of the adapter's restoration, and the
+                    // failure of one must not abandon the other.
+                    // The adapter completes here, routes-based - the
+                    // pending mechanism above stays reserved for a
+                    // world that is not ready yet, never for an IP
+                    // failure that already happened
                     RestoreRoutes(adapters[i], ifindex);
 
                     for (size_t r = 0; r < adapters[i].routes.size(); r++)
