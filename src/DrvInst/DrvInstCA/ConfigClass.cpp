@@ -739,27 +739,38 @@ bool ConfigRead::IsLinkLocalIPv6Address(std::wstring const& address)
     return ((hextet & 0xffc0U) == 0xfe80U);
 }
 
-std::vector<std::wstring> ConfigRead::SplitStringAsVector(std::wstring& line, const PCWSTR delim, SplitType type)
+// The split is deliberately non-consuming: the array records are
+// classified twice over the same value (an IPv4 and an IPv6 pass),
+// and a consuming split used to leave the second pass the final
+// token alone - every IPv6 entry but the last one was silently
+// dropped from the restore, so an adapter with a static IPv4
+// address, its link-local and a manual static IPv6 address parsed
+// to the manual address alone.  The const reference makes the
+// no-consumption contract compiler-enforced
+std::vector<std::wstring> ConfigRead::SplitStringAsVector(std::wstring const& line, const PCWSTR delim, SplitType type)
 {
     std::vector<std::wstring> rdata;
-    size_t end = line.find(delim);
-    while (end != -1)
+    size_t start = 0;
+    size_t end = line.find(delim, start);
+    while (end != std::wstring::npos)
     {
+        const std::wstring token = line.substr(start, end - start);
         if ((type == SplitType::None) ||
-            ((type == SplitType::Ipv4) && IsValidIPv4Address(line.substr(0, end).c_str())) ||
-            ((type == SplitType::Ipv6) && !IsValidIPv4Address(line.substr(0, end).c_str())))
+            ((type == SplitType::Ipv4) && IsValidIPv4Address(token.c_str())) ||
+            ((type == SplitType::Ipv6) && !IsValidIPv4Address(token.c_str())))
         {
-            rdata.push_back(line.substr(0, end).c_str());
+            rdata.push_back(token);
         }
-        line.erase(line.begin(), line.begin() + end + 1);
-        end = line.find(delim);
+        start = end + 1;
+        end = line.find(delim, start);
     }
 
+    const std::wstring token = line.substr(start);
     if ((type == SplitType::None) ||
-        ((type == SplitType::Ipv4) && IsValidIPv4Address(line.substr(0, end).c_str())) ||
-        ((type == SplitType::Ipv6) && !IsValidIPv4Address(line.substr(0, end).c_str())))
+        ((type == SplitType::Ipv4) && IsValidIPv4Address(token.c_str())) ||
+        ((type == SplitType::Ipv6) && !IsValidIPv4Address(token.c_str())))
     {
-        rdata.push_back(line.substr(0, end).c_str());
+        rdata.push_back(token);
     }
 
     return rdata;
@@ -823,8 +834,6 @@ bool ConfigRead::ProcessString(std::vector<std::wstring>& vector)
 
 bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
 {
-    // SplitStringAsVector consumes its input, so keep a copy for logging
-    std::wstring value = vector[2];
     std::vector<std::wstring> fields = SplitStringAsVector(vector[2], STRING_DELIM);
 
     // The writer emits exactly three fields - prefix, next hop,
@@ -836,7 +845,7 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
     // most-preferred metric 0 silently substituted)
     if (((fields.size() != 3) && (fields.size() != 4)) || fields[0].empty())
     {
-        LogReport(S_OK, L"Skipping a malformed route entry '%ws'", value.c_str());
+        LogReport(S_OK, L"Skipping a malformed route entry '%ws'", vector[2].c_str());
         m_route_parse_failed = true;
         return false;
     }
@@ -869,7 +878,7 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
     if (!numeric || (significant > 5) || (parsed > 65535))
     {
         LogReport(S_OK, L"Skipping a route entry with an invalid "
-                 L"metric '%ws'", value.c_str());
+                 L"metric '%ws'", vector[2].c_str());
         m_route_parse_failed = true;
         return false;
     }
@@ -887,7 +896,7 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
         if (fields[3].compare(ROUTE_ACTIVE_FLAG) != 0)
         {
             LogReport(S_OK, L"Skipping a route entry with an invalid store "
-                     L"marker '%ws'", value.c_str());
+                     L"marker '%ws'", vector[2].c_str());
             m_route_parse_failed = true;
             return false;
         }

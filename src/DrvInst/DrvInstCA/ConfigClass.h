@@ -214,7 +214,7 @@ protected:
         Ipv4,
         Ipv6
     };
-    std::vector<std::wstring> SplitStringAsVector(std::wstring& line, const PCWSTR delim, SplitType type = SplitType::None);
+    std::vector<std::wstring> SplitStringAsVector(std::wstring const& line, const PCWSTR delim, SplitType type = SplitType::None);
     bool ProcessInteger(std::vector<std::wstring>& vector);
     bool ProcessString(std::vector<std::wstring>& vector);
     bool ProcessRoute(std::vector<std::wstring>& vector);
