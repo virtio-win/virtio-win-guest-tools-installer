@@ -224,12 +224,18 @@ protected:
     bool ApplyAdapterConfig(AdapterConfig const& cfg);
     bool RestoreRoutes(AdapterConfig& cfg, int ifIndex);
 private:
-    bool EnableStatic(AdapterConfig const& cfg, bool ipv4 = true);
+    // The address and subnet lists are passed explicitly: the IPv6
+    // caller filters the autoconfigured link-local entries out of
+    // the saved list before applying it, so the method must not
+    // dig the lists out of the configuration itself
+    bool EnableStatic(std::vector<std::wstring> const& addr,
+                      std::vector<std::wstring> const& subnet);
     bool SetDNSServer(AdapterConfig const& cfg);
     bool SetGateWays(AdapterConfig const& cfg, bool ipv4 = true);
     bool EnableDNS(AdapterConfig const& cfg);
     bool BuildSafeArrayFromVector(SAFEARRAY** sa, std::vector<std::wstring> const& arr);
     bool IsValidIPv4Address(std::wstring const& address);
+    bool IsLinkLocalIPv6Address(std::wstring const& address);
 protected:
     AdapterConfig cur;
     std::vector<AdapterConfig> adapters;

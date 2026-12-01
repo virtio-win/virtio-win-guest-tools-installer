@@ -695,6 +695,50 @@ bool ConfigRead::IsValidIPv4Address(std::wstring const& address)
     return (swscanf_s(address.c_str(), IPV4_FORMAT, &a, &b, &c, &d) == 4);
 }
 
+// An IPv6 address is link-local when its first hextet carries the
+// fe80::/10 prefix, i.e. reads fe80 through febf: the stack
+// autoconfigures such an address per interface, so it can never be
+// statically assigned.  The test is exact - a prefix comparison on
+// the parsed hextet, nothing else: an address that does not
+// provably carry the prefix (a real static address, a malformed
+// entry) is never classified link-local here, it is applied and
+// left to WMI to accept or reject
+bool ConfigRead::IsLinkLocalIPv6Address(std::wstring const& address)
+{
+    const size_t end = address.find(L':');
+    // Without a first hextet of 1 to 4 hex digits the prefix is
+    // not decidable: treat the address as not link-local, the
+    // conservative direction
+    if ((end == std::wstring::npos) || (end == 0) || (end > 4))
+    {
+        return false;
+    }
+    unsigned int hextet = 0;
+    for (size_t i = 0; i < end; i++)
+    {
+        const wchar_t c = address[i];
+        unsigned int digit;
+        if ((c >= L'0') && (c <= L'9'))
+        {
+            digit = (unsigned int)(c - L'0');
+        }
+        else if ((c >= L'a') && (c <= L'f'))
+        {
+            digit = 10 + (unsigned int)(c - L'a');
+        }
+        else if ((c >= L'A') && (c <= L'F'))
+        {
+            digit = 10 + (unsigned int)(c - L'A');
+        }
+        else
+        {
+            return false;
+        }
+        hextet = (hextet << 4) | digit;
+    }
+    return ((hextet & 0xffc0U) == 0xfe80U);
+}
+
 std::vector<std::wstring> ConfigRead::SplitStringAsVector(std::wstring& line, const PCWSTR delim, SplitType type)
 {
     std::vector<std::wstring> rdata;
@@ -1056,7 +1100,8 @@ bool ConfigRead::BuildSafeArrayFromVector(SAFEARRAY** sa, std::vector<std::wstri
     return false;
 }
 
-bool ConfigRead::EnableStatic(AdapterConfig const& cfg, bool ipv4)
+bool ConfigRead::EnableStatic(std::vector<std::wstring> const& addr,
+                              std::vector<std::wstring> const& subnet)
 {
     CComPtr<IWbemClassObject> pInInstClass = nullptr;
     bool result = false;
@@ -1065,8 +1110,8 @@ bool ConfigRead::EnableStatic(AdapterConfig const& cfg, bool ipv4)
     {
         SAFEARRAY* sa1 = nullptr;
         SAFEARRAY* sa2 = nullptr;
-        if (BuildSafeArrayFromVector(&sa1, ipv4 ? cfg.ipv4_addr : cfg.ipv6_addr) &&
-            BuildSafeArrayFromVector(&sa2, ipv4 ? cfg.ipv4_subnet : cfg.ipv6_subnet))
+        if (BuildSafeArrayFromVector(&sa1, addr) &&
+            BuildSafeArrayFromVector(&sa2, subnet))
         {
             CComVariant var1;
             var1.vt = VT_ARRAY | VT_BSTR;
@@ -1306,13 +1351,54 @@ bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
     m_ip_config_failed_last_call = false;
     bool bOK = true;
 
-    if (!cfg.ipv4_addr.empty() && !EnableStatic(cfg, true))
+    if (!cfg.ipv4_addr.empty() && !EnableStatic(cfg.ipv4_addr, cfg.ipv4_subnet))
     {
         bOK = false;
         LogReport(S_OK, L"EnableStatic IPv4 failed");
     }
 
-    if (!cfg.ipv6_addr.empty() && !EnableStatic(cfg, false))
+    // The saved IPv6 address list is applied minus its
+    // autoconfigured link-local entries: those are generated per
+    // interface and cannot be statically assigned, and EnableStatic
+    // rejects the whole list that carries one - deterministically,
+    // which used to fail the IPv6 half of every adapter whose only
+    // IPv6 address is the link-local one (the common case for an
+    // adapter with a static IPv4 configuration).  The capture still
+    // saves them - the file keeps the full fidelity of the
+    // adapter's address list - and files written by earlier
+    // versions carry them too: the skip lives here, where the file
+    // is consumed.  The subnet prefixes are filtered in lock step,
+    // index-paired with their addresses the way the writer saves
+    // the two arrays
+    std::vector<std::wstring> ipv6_addr;
+    std::vector<std::wstring> ipv6_subnet;
+    std::wstring skipped;
+    for (size_t i = 0; i < cfg.ipv6_addr.size(); i++)
+    {
+        if (IsLinkLocalIPv6Address(cfg.ipv6_addr[i]))
+        {
+            if (!skipped.empty())
+            {
+                skipped += L", ";
+            }
+            skipped += cfg.ipv6_addr[i];
+            continue;
+        }
+        ipv6_addr.push_back(cfg.ipv6_addr[i]);
+        if (i < cfg.ipv6_subnet.size())
+        {
+            ipv6_subnet.push_back(cfg.ipv6_subnet[i]);
+        }
+    }
+    if (!skipped.empty())
+    {
+        LogReport(S_OK, L"Not applying the autoconfigured IPv6 link-local "
+                 L"address(es) %ws of mac=%ws: they are generated per "
+                 L"interface and cannot be statically assigned",
+                 skipped.c_str(), cfg.mac_addr.c_str());
+    }
+
+    if (!ipv6_addr.empty() && !EnableStatic(ipv6_addr, ipv6_subnet))
     {
         bOK = false;
         LogReport(S_OK, L"EnableStatic IPv6 failed");
