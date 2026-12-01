@@ -42,6 +42,12 @@ static const DWORD RESTORE_RETRY_DELAY_MS = 3000;
 static const int ROUTE_RESTORE_ATTEMPTS = 5;
 static const DWORD ROUTE_RETRY_DELAY_MS = 1000;
 
+// Static IPv6 addresses are retried the same way the routes are:
+// created through the NetTCPIP provider once the adapter is
+// matched, re-attempting only the ones that are still missing
+static const int ADDR_RESTORE_ATTEMPTS = 5;
+static const DWORD ADDR_RETRY_DELAY_MS = 1000;
+
 // A failed route collection is retried in place, like a failed route
 // creation: a transient failure must not silently drop routes from
 // the capture
@@ -1377,6 +1383,22 @@ bool ConfigRead::SetGateWays(AdapterConfig const& cfg, bool ipv4)
 
 bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
 {
+    // The legacy WMI IP-configuration half of the restore: the
+    // static IPv4 addresses, the DNS servers and the default
+    // gateways.  The static IPv6 addresses are deliberately NOT
+    // applied here: EnableStatic rejects every IPv6 address on the
+    // supported platforms - verified on the suite's guests: the
+    // error code 70 for an IPv6 list with a prefix-length or a
+    // mask subnet, pure or mixed with IPv4, on a DHCP-enabled or
+    // an already-static adapter - so they are restored by
+    // RestoreIPv6Addresses through the NetTCPIP provider instead.
+    // An IPv6 default gateway hits the same wall (SetGateways
+    // rejects it with the error code 71, verified): a
+    // configuration that carries one fails here loudly and shows
+    // in the restoration summary rather than being silently
+    // dropped - restoring it would be a default route, which is
+    // route-restoration territory
+    //
     // A failed call is logged and the restore proceeds - the routes
     // of the adapter are restored regardless of the IP outcome, so
     // the return value must stay true (a pre-existing contract, and
@@ -1398,74 +1420,6 @@ bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
     {
         bOK = false;
         LogReport(S_OK, L"EnableStatic IPv4 failed");
-    }
-
-    // The saved IPv6 address list is applied minus its
-    // autoconfigured link-local entries: those are generated per
-    // interface and cannot be statically assigned, and EnableStatic
-    // rejects the whole list that carries one - deterministically,
-    // which used to fail the IPv6 half of every adapter whose only
-    // IPv6 address is the link-local one (the common case for an
-    // adapter with a static IPv4 configuration).  The capture still
-    // saves them - the file keeps the full fidelity of the
-    // adapter's address list - and files written by earlier
-    // versions carry them too: the skip lives here, where the file
-    // is consumed.  The subnet prefixes are filtered in lock step,
-    // index-paired with their addresses the way the writer saves
-    // the two arrays
-    std::vector<std::wstring> ipv6_addr;
-    std::vector<std::wstring> ipv6_subnet;
-    std::wstring skipped;
-    for (size_t i = 0; i < cfg.ipv6_addr.size(); i++)
-    {
-        if (IsLinkLocalIPv6Address(cfg.ipv6_addr[i]))
-        {
-            if (!skipped.empty())
-            {
-                skipped += L", ";
-            }
-            skipped += cfg.ipv6_addr[i];
-            continue;
-        }
-        ipv6_addr.push_back(cfg.ipv6_addr[i]);
-        if (i < cfg.ipv6_subnet.size())
-        {
-            ipv6_subnet.push_back(cfg.ipv6_subnet[i]);
-        }
-    }
-    if (!skipped.empty())
-    {
-        LogReport(S_OK, L"Not applying the autoconfigured IPv6 link-local "
-                 L"address(es) %ws of mac=%ws: they are generated per "
-                 L"interface and cannot be statically assigned",
-                 skipped.c_str(), cfg.mac_addr.c_str());
-    }
-    if (cfg.ipv6_subnet.size() > cfg.ipv6_addr.size())
-    {
-        // A subnet prefix with no paired address cannot be applied
-        // by anyone: the writer saves the two arrays index-paired,
-        // so an unpaired tail is damage.  It is dropped either way -
-        // say so instead of letting it vanish silently, in the same
-        // style as the skipped addresses above
-        std::wstring unpaired;
-        for (size_t i = cfg.ipv6_addr.size(); i < cfg.ipv6_subnet.size(); i++)
-        {
-            if (!unpaired.empty())
-            {
-                unpaired += L", ";
-            }
-            unpaired += cfg.ipv6_subnet[i];
-        }
-        LogReport(S_OK, L"Not applying the IPv6 subnet prefix(es) %ws of "
-                 L"mac=%ws: no address is paired with them in the saved "
-                 L"configuration",
-                 unpaired.c_str(), cfg.mac_addr.c_str());
-    }
-
-    if (!ipv6_addr.empty() && !EnableStatic(ipv6_addr, ipv6_subnet))
-    {
-        bOK = false;
-        LogReport(S_OK, L"EnableStatic IPv6 failed");
     }
 
     if (!cfg.dns_serv_srch_ord.empty() && !SetDNSServer(cfg))
@@ -1501,6 +1455,259 @@ bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
     }
 
     return true;
+}
+
+// A saved IPv6 subnet prefix, validated exactly - the writer stores
+// WMI's own IPSubnet value for an IPv6 address, a prefix length
+// ("64"), and a damaged value must be rejected rather than
+// numeric-prefix-accepted: _wtoi("64junk") would silently create
+// the address with the prefix 64
+static bool ParsePrefixLength(std::wstring const& value, unsigned int& prefix)
+{
+    if (value.empty() || (value.size() > 3))
+    {
+        return false;
+    }
+    unsigned int parsed = 0;
+    for (size_t i = 0; i < value.size(); i++)
+    {
+        const wchar_t c = value[i];
+        if ((c < L'0') || (c > L'9'))
+        {
+            return false;
+        }
+        parsed = (parsed * 10) + (unsigned int)(c - L'0');
+    }
+    if ((parsed < 1) || (parsed > 128))
+    {
+        return false;
+    }
+    prefix = parsed;
+    return true;
+}
+
+// True when the saved IPv6 address list holds an entry the restore
+// applies: a static address, not an autoconfigured link-local one
+bool ConfigRead::HasStaticIpv6Address(AdapterConfig const& cfg)
+{
+    for (size_t i = 0; i < cfg.ipv6_addr.size(); i++)
+    {
+        if (!IsLinkLocalIPv6Address(cfg.ipv6_addr[i]))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The static IPv6 addresses are restored through the NetTCPIP
+// provider, not the legacy IP-configuration API: EnableStatic
+// rejects every IPv6 address outright on the supported platforms
+// (verified on the suite's guests: the error code 70 for an IPv6
+// list with a prefix-length or a mask subnet, pure or mixed with
+// IPv4, on a DHCP-enabled or an already-static adapter), while
+// MSFT_NetIPAddress::Create assigns them - verified as well: the
+// address lands with PrefixOrigin=Manual and WMI reports it back
+// in IPAddress/IPSubnet exactly as the capture saved them, so the
+// next capture round-trips.  Create reports success as an absent
+// ReturnValue (VT_NULL, exactly like MSFT_NetRoute::Create) and
+// is NOT idempotent - re-creating an address the interface already
+// has fails - so every address is created at most once per run:
+// the per-address applied flags survive the retries of a
+// still-pending adapter, and an applied address is never
+// re-created
+bool ConfigRead::RestoreIPv6Addresses(AdapterConfig& cfg, int ifIndex)
+{
+    // The autoconfigured link-local entries are skipped per
+    // address: they are generated per interface and cannot be
+    // statically assigned, so Create would reject them - an
+    // adapter with a real static IPv6 address alongside its
+    // link-local still gets the real one restored.  The capture
+    // saves them - the file keeps the full fidelity of the
+    // adapter's address list - and files written by earlier
+    // versions carry them too: the skip lives here, where the file
+    // is consumed
+    std::wstring skipped;
+    for (size_t i = 0; i < cfg.ipv6_addr.size(); i++)
+    {
+        if (IsLinkLocalIPv6Address(cfg.ipv6_addr[i]))
+        {
+            if (!skipped.empty())
+            {
+                skipped += L", ";
+            }
+            skipped += cfg.ipv6_addr[i];
+        }
+    }
+    if (!skipped.empty())
+    {
+        LogReport(S_OK, L"Not applying the autoconfigured IPv6 link-local "
+                 L"address(es) %ws of mac=%ws: they are generated per "
+                 L"interface and cannot be statically assigned",
+                 skipped.c_str(), cfg.mac_addr.c_str());
+    }
+    if (cfg.ipv6_subnet.size() > cfg.ipv6_addr.size())
+    {
+        // A subnet prefix with no paired address cannot be applied
+        // by anyone: the writer saves the two arrays index-paired,
+        // so an unpaired tail is damage.  It is dropped either way -
+        // say so instead of letting it vanish silently, in the same
+        // style as the skipped addresses above
+        std::wstring unpaired;
+        for (size_t i = cfg.ipv6_addr.size(); i < cfg.ipv6_subnet.size(); i++)
+        {
+            if (!unpaired.empty())
+            {
+                unpaired += L", ";
+            }
+            unpaired += cfg.ipv6_subnet[i];
+        }
+        LogReport(S_OK, L"Not applying the IPv6 subnet prefix(es) %ws of "
+                 L"mac=%ws: no address is paired with them in the saved "
+                 L"configuration",
+                 unpaired.c_str(), cfg.mac_addr.c_str());
+    }
+
+    if (!HasStaticIpv6Address(cfg))
+    {
+        return true;
+    }
+
+    if (cfg.ipv6_addr_applied.size() != cfg.ipv6_addr.size())
+    {
+        cfg.ipv6_addr_applied.assign(cfg.ipv6_addr.size(), false);
+    }
+
+    // The WMI connection, the method lookup and the address
+    // creation are retried together, like the routes: a transient
+    // failure of any of them must not lose the addresses, while
+    // addresses already created successfully are never re-created
+    for (int attempt = 1; attempt <= ADDR_RESTORE_ATTEMPTS; attempt++)
+    {
+        ManagementClass netaddr(NETIPADDR_CLASS, NETROUTE_NAMESPACE);
+
+        if (!netaddr.Connect())
+        {
+            LogReport(S_OK, L"Cannot connect to %ws (attempt %d of %d)",
+                     NETROUTE_NAMESPACE, attempt, ADDR_RESTORE_ATTEMPTS);
+        }
+        else
+        {
+            bool bAll = true;
+
+            for (size_t i = 0; i < cfg.ipv6_addr.size(); i++)
+            {
+                if (IsLinkLocalIPv6Address(cfg.ipv6_addr[i]) ||
+                    cfg.ipv6_addr_applied[i])
+                {
+                    continue;
+                }
+
+                // The saved subnet prefix of the address, paired by
+                // index the way the writer saves the two arrays
+                unsigned int prefix = 0;
+                if ((i >= cfg.ipv6_subnet.size()) ||
+                    !ParsePrefixLength(cfg.ipv6_subnet[i], prefix))
+                {
+                    LogReport(S_OK, L"Cannot restore the IPv6 address %ws of "
+                             L"mac=%ws: its saved subnet prefix '%ws' is not "
+                             L"a valid prefix length",
+                             cfg.ipv6_addr[i].c_str(), cfg.mac_addr.c_str(),
+                             (i < cfg.ipv6_subnet.size()) ?
+                                 cfg.ipv6_subnet[i].c_str() : L"(none)");
+                    bAll = false;
+                    continue;
+                }
+
+                // The input instance is spawned per address: a Put
+                // on an instance reused across addresses leaves the
+                // property in place for the later ones
+                CComPtr<IWbemClassObject> pInInstClass = nullptr;
+                if (!netaddr.GetMethod(CREATE_ADDRESS_METHOD, pInInstClass))
+                {
+                    LogReport(S_OK, L"Cannot get the %ws method of %ws "
+                             L"(attempt %d of %d)",
+                             CREATE_ADDRESS_METHOD, NETIPADDR_CLASS,
+                             attempt, ADDR_RESTORE_ATTEMPTS);
+                    bAll = false;
+                    continue;
+                }
+
+                CComVariant var_addr(cfg.ipv6_addr[i].c_str());
+                CComVariant var_prefix((int)prefix);
+                CComVariant var_ifindex((int)ifIndex);
+                int ret = -1;
+
+                if (netaddr.Put(pInInstClass, IPADDR, &var_addr) &&
+                    netaddr.Put(pInInstClass, PREFIXLEN, &var_prefix) &&
+                    netaddr.Put(pInInstClass, IFINDEX, &var_ifindex) &&
+                    netaddr.ExecMethod(pInInstClass, CREATE_ADDRESS_METHOD, &ret, false))
+                {
+                    if (ret == 0)
+                    {
+                        cfg.ipv6_addr_applied[i] = true;
+                        LogReport(S_OK, L"Restored the IPv6 address %ws/%d "
+                                 L"on interface %d",
+                                 cfg.ipv6_addr[i].c_str(), (int)prefix, ifIndex);
+                    }
+                    else
+                    {
+                        LogReport(S_OK, L"%ws failed for the IPv6 address %ws "
+                                 L"on interface %d with error %d (attempt %d "
+                                 L"of %d)",
+                                 CREATE_ADDRESS_METHOD, cfg.ipv6_addr[i].c_str(),
+                                 ifIndex, ret, attempt, ADDR_RESTORE_ATTEMPTS);
+                        bAll = false;
+                    }
+                }
+                else
+                {
+                    LogReport(S_OK, L"Failed to restore the IPv6 address %ws "
+                             L"on interface %d (attempt %d of %d)",
+                             cfg.ipv6_addr[i].c_str(), ifIndex,
+                             attempt, ADDR_RESTORE_ATTEMPTS);
+                    bAll = false;
+                }
+            }
+
+            if (bAll)
+            {
+                return true;
+            }
+        }
+
+        if (attempt < ADDR_RESTORE_ATTEMPTS)
+        {
+            LogReport(S_OK, L"Retrying the failed IPv6 address(es) on "
+                     L"interface %d in %lu ms",
+                     ifIndex, ADDR_RETRY_DELAY_MS);
+            Sleep(ADDR_RETRY_DELAY_MS);
+        }
+    }
+
+    // Sticky for the whole run, like every IP-configuration
+    // failure: the restoration summary must name it, which the
+    // matched-adapter count cannot
+    m_ip_config_failed = true;
+
+    std::wstring failed;
+    for (size_t i = 0; i < cfg.ipv6_addr.size(); i++)
+    {
+        if (!IsLinkLocalIPv6Address(cfg.ipv6_addr[i]) && !cfg.ipv6_addr_applied[i])
+        {
+            if (!failed.empty())
+            {
+                failed += L", ";
+            }
+            failed += cfg.ipv6_addr[i];
+        }
+    }
+
+    LogReport(S_OK, L"IPv6 addresses not restored after %d attempts on "
+             L"interface %d: %ws",
+             ADDR_RESTORE_ATTEMPTS, ifIndex, failed.c_str());
+
+    return false;
 }
 
 bool ConfigRead::RestoreRoutes(AdapterConfig& cfg, int ifIndex)
@@ -1829,36 +2036,40 @@ bool ConfigRead::Run()
                 {
                     LogReport(S_OK, L"Restoring adapter mac=%ws (attempt %d)",
                              mac.c_str(), attempt);
-                    // The interface index only anchors the routes, so
-                    // it must not gate the IP settings: an adapter
-                    // with routes whose index cannot be read is left
-                    // pending below (RestoreRoutes ignores the index
-                    // for an empty route list, so 0 is a harmless
-                    // placeholder), and the IP configuration is
-                    // applied as soon as the adapter is matched -
-                    // once it succeeds, because a pending adapter is
-                    // revisited by every attempt and a successful
-                    // application must not be repeated, while a
-                    // failed one is retried on those visits.  The
-                    // converse must never hold: the routes below are
-                    // not gated by the IP outcome, so an IP failure
-                    // costs the IP settings alone, never the routes
+                    // The interface index anchors the routes and the
+                    // static IPv6 addresses, so it must not gate the
+                    // legacy-IP settings: an adapter with those whose
+                    // index cannot be read is left pending below
+                    // (RestoreRoutes ignores the index for an empty
+                    // route list, so 0 is a harmless placeholder),
+                    // and the IP configuration is applied as soon as
+                    // the adapter is matched - once it succeeds,
+                    // because a pending adapter is revisited by every
+                    // attempt and a successful application must not
+                    // be repeated, while a failed one is retried on
+                    // those visits.  The converse must never hold:
+                    // the routes below are not gated by the IP
+                    // outcome, so an IP failure costs the IP settings
+                    // alone, never the routes
                     int ifindex = 0;
                     bool ifindex_ok = true;
-                    if (!adapters[i].routes.empty())
+                    if (!adapters[i].routes.empty() ||
+                        HasStaticIpv6Address(adapters[i]))
                     {
                         ifindex = nac->GetIntProperty(IFINDEX);
                         ifindex_ok = !nac->IsReadFailed();
                         if (!ifindex_ok)
                         {
-                            // Binding the routes to a bogus interface index
-                            // and marking the adapter as restored would lose
-                            // its routes for good: leave the routes pending
-                            // so the retry loop above revisits the adapter -
-                            // the IP settings are applied below regardless
+                            // Binding the routes and the IPv6
+                            // addresses to a bogus interface index
+                            // and marking the adapter as restored
+                            // would lose them for good: leave them
+                            // pending so the retry loop above
+                            // revisits the adapter - the IP settings
+                            // are applied below regardless
                             LogReport(S_OK, L"Cannot read the interface index "
-                                     L"of mac=%ws, retrying the routes in "
-                                     L"the next attempt",
+                                     L"of mac=%ws, retrying the routes and the "
+                                     L"static IPv6 addresses in the next attempt",
                                      mac.c_str());
                         }
                     }
@@ -1876,7 +2087,12 @@ bool ConfigRead::Run()
                         // sticky m_ip_config_failed is not consulted
                         // here on purpose - a transient failure that
                         // a retry repairs must still show in the
-                        // final summary
+                        // final summary.  The static IPv6 addresses
+                        // are outside this flag on purpose: they are
+                        // created through their own provider with
+                        // their own per-address state, and their
+                        // failure must not force the idempotent
+                        // legacy-IP application to repeat
                         adapters[i].ip_settings_applied =
                             !m_ip_config_failed_last_call;
                     }
@@ -1884,6 +2100,14 @@ bool ConfigRead::Run()
                     {
                         break;
                     }
+                    // The static IPv6 addresses are created through
+                    // the NetTCPIP provider, like the routes, and
+                    // retried the same way: only the addresses that
+                    // are still missing are re-attempted.  The
+                    // autoconfigured link-local entries are skipped
+                    // with a log line naming the adapter, the
+                    // capture keeps saving them
+                    RestoreIPv6Addresses(adapters[i], ifindex);
                     // Route restoration retries independently of
                     // the adapter loop above, which only covers the
                     // adapter not being re-enumerated yet: once the

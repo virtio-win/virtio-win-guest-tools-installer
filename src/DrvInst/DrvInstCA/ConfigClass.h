@@ -102,6 +102,17 @@ const PCWSTR ROUTEPROTO = _TEXT("Protocol");
 const PCWSTR CREATE_ROUTE_METHOD = _TEXT("Create");
 const PCWSTR POLICYSTORE = _TEXT("PolicyStore");
 
+// The static IPv6 addresses are created through the NetTCPIP
+// provider as well (the same ROOT\StandardCimv2 namespace as the
+// route class): the legacy IP-configuration API rejects every
+// IPv6 address outright, while MSFT_NetIPAddress::Create assigns
+// them.  IPAddress and InterfaceIndex reuse the IPADDR and IFINDEX
+// record/property constants - the parameter names are the same
+// strings
+const PCWSTR NETIPADDR_CLASS = _TEXT("MSFT_NetIPAddress");
+const PCWSTR PREFIXLEN = _TEXT("PrefixLength");
+const PCWSTR CREATE_ADDRESS_METHOD = _TEXT("Create");
+
 // The NetTCPIP provider writes a route created without an explicit
 // PolicyStore to both the active and the persistent store ('route add
 // -p' semantics); an explicit store scopes the creation to it (and
@@ -192,6 +203,13 @@ struct AdapterConfig
     // retry of an adapter whose routes are still pending
     bool ip_settings_applied = false;
 
+    // Set once an IPv6 address has been created on the matched
+    // adapter, index-paired with ipv6_addr: MSFT_NetIPAddress::Create
+    // is not idempotent (re-creating an address the interface
+    // already has fails), so a retry of a still-pending adapter must
+    // not re-create an address it already applied
+    std::vector<bool> ipv6_addr_applied;
+
     unsigned int ip_conn_metr = 0;
     unsigned int index = 0;
 };
@@ -222,12 +240,14 @@ protected:
     bool ProcessArrayOfStrings(std::vector<std::wstring>& vector);
     bool ProcessParametesAsVector(std::vector<std::wstring>& vector);
     bool ApplyAdapterConfig(AdapterConfig const& cfg);
+    bool RestoreIPv6Addresses(AdapterConfig& cfg, int ifIndex);
     bool RestoreRoutes(AdapterConfig& cfg, int ifIndex);
 private:
-    // The address and subnet lists are passed explicitly: the IPv6
-    // caller filters the autoconfigured link-local entries out of
-    // the saved list before applying it, so the method must not
-    // dig the lists out of the configuration itself
+    // The address and subnet lists are passed explicitly, so the
+    // method does not dig them out of the configuration itself.
+    // IPv4 only: the legacy API rejects every IPv6 address (see
+    // RestoreIPv6Addresses for the NetTCPIP path the static IPv6
+    // addresses take instead)
     bool EnableStatic(std::vector<std::wstring> const& addr,
                       std::vector<std::wstring> const& subnet);
     bool SetDNSServer(AdapterConfig const& cfg);
@@ -236,6 +256,7 @@ private:
     bool BuildSafeArrayFromVector(SAFEARRAY** sa, std::vector<std::wstring> const& arr);
     bool IsValidIPv4Address(std::wstring const& address);
     bool IsLinkLocalIPv6Address(std::wstring const& address);
+    bool HasStaticIpv6Address(AdapterConfig const& cfg);
 protected:
     AdapterConfig cur;
     std::vector<AdapterConfig> adapters;
