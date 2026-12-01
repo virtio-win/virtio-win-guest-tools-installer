@@ -1304,15 +1304,16 @@ bool ConfigRead::EnableDNS(AdapterConfig const& cfg)
         // (before the unset-record parse fix it reached this call
         // as a one-element array of the empty string).  Verified
         // on every supported platform (Server 2025, Windows 10,
-        // Server 2016): the provider declares EnableDNS but
-        // rejects an instance-path invocation with 'Invalid
-        // method', and this call goes through the class path (the
-        // pre-existing RHEL-277333 divergence), which succeeds
-        // vacuously and applies nothing - so on the supported
-        // platforms no DNS setting can change here regardless of
-        // which parameters are put, and the omitted-parameter
-        // convention above matters only where the method is
-        // actually implemented
+        // Server 2016): the method is marked Static in the class
+        // MOF there (EnableWINS is marked static as well), so an
+        // instance-path invocation is rejected with 'Invalid
+        // method' and the class-path invocation this call makes is
+        // the formally valid one - but a static EnableDNS carries
+        // no adapter identity and applies nothing (the
+        // pre-existing RHEL-277333 behavior), so no DNS setting
+        // can change here regardless of which parameters are put,
+        // and the omitted-parameter convention above matters only
+        // where the method is implemented as an instance method
         SAFEARRAY* sa1 = nullptr;
         SAFEARRAY* sa2 = nullptr;
         if ((cfg.dns_serv_srch_ord.empty() ||
@@ -1507,7 +1508,10 @@ bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
     // passed because an unset record used to parse to a
     // one-element list of the empty string: an adapter with a
     // connection-specific DNS domain and no custom suffix list
-    // would have had its domain silently skipped
+    // would have had its domain silently skipped.  On the
+    // supported platforms the call is inert - the method is marked
+    // static in the MOF and the class-path invocation below
+    // applies nothing (see EnableDNS for the verification)
     if ((!cfg.dns_serv_srch_ord.empty() || !cfg.dns_dom_suff_srch_ord.empty() ||
          !cfg.dns_dom.empty() || !cfg.dns_host_name.empty()) && !EnableDNS(cfg))
     {
