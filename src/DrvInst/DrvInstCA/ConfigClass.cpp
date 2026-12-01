@@ -945,6 +945,24 @@ bool ConfigRead::ProcessBoolean(std::vector<std::wstring>& vector)
     return true;
 }
 
+// A non-empty array value with an empty token - a doubled
+// delimiter, or a leading or a trailing one: the writer joins real
+// array elements and never emits one, so it is damage, and merely
+// dropping the empty element would silently shift the index
+// pairing of the parallel address and subnet arrays (an address
+// would pick up the prefix of its neighbor)
+static bool HasEmptyArrayToken(std::wstring const& value)
+{
+    if (value.empty())
+    {
+        return false;
+    }
+    const std::wstring doubled = std::wstring(STRING_DELIM) + STRING_DELIM;
+    return (value[0] == *STRING_DELIM) ||
+           (value[value.size() - 1] == *STRING_DELIM) ||
+           (value.find(doubled) != std::wstring::npos);
+}
+
 // An unset array record carries an empty value, and the split of an
 // empty value yields the empty string as its single entry: the
 // empty-string element passes the !empty() guards of the restore
@@ -971,6 +989,18 @@ static void DropEmptyElements(std::vector<std::wstring>& list)
 bool ConfigRead::ProcessArrayOfStrings(std::vector<std::wstring>& vector)
 {
     std::wstring method(vector[0].c_str());
+
+    // A non-empty value with an empty token is damage the writer
+    // never emits (see HasEmptyArrayToken): reject the record the
+    // way the route records reject damage - the flag refuses a
+    // tagged candidate wholesale, a legacy file drops the record
+    if (HasEmptyArrayToken(vector[2]))
+    {
+        LogReport(S_OK, L"Skipping a malformed %ws record '%ws'",
+                 method.c_str(), vector[2].c_str());
+        m_route_parse_failed = true;
+        return false;
+    }
 
     if (method == IPADDR)
     {
@@ -1268,24 +1298,37 @@ bool ConfigRead::EnableDNS(AdapterConfig const& cfg)
 
     if (nac->GetMethod(ENDNS_METHOD, pInInstClass))
     {
+        // An omitted in-parameter leaves the setting unchanged, so
+        // each array is only put when the capture saved one: an
+        // unset search order must not be re-applied as an array
+        // (before the unset-record parse fix it reached this call
+        // as a one-element array of the empty string)
         SAFEARRAY* sa1 = nullptr;
         SAFEARRAY* sa2 = nullptr;
-        if (BuildSafeArrayFromVector(&sa1, cfg.dns_serv_srch_ord) &&
-            BuildSafeArrayFromVector(&sa2, cfg.dns_dom_suff_srch_ord))
+        if ((cfg.dns_serv_srch_ord.empty() ||
+             BuildSafeArrayFromVector(&sa1, cfg.dns_serv_srch_ord)) &&
+            (cfg.dns_dom_suff_srch_ord.empty() ||
+             BuildSafeArrayFromVector(&sa2, cfg.dns_dom_suff_srch_ord)))
         {
             CComVariant var1(cfg.dns_host_name.c_str());
             CComVariant var2(cfg.dns_dom.c_str());
 
             CComVariant var3;
-            var3.vt = VT_ARRAY | VT_BSTR;
-            var3.parray = sa1;
+            if (sa1)
+            {
+                var3.vt = VT_ARRAY | VT_BSTR;
+                var3.parray = sa1;
+            }
             CComVariant var4;
-            var4.vt = VT_ARRAY | VT_BSTR;
-            var4.parray = sa2;
+            if (sa2)
+            {
+                var4.vt = VT_ARRAY | VT_BSTR;
+                var4.parray = sa2;
+            }
             if (nac->Put(pInInstClass, DNSHOSTNAME, &var1) &&
                 nac->Put(pInInstClass, DNSDOM, &var2) &&
-                nac->Put(pInInstClass, DNSSRCHORD, &var3) &&
-                nac->Put(pInInstClass, DNSDMSUFSRCHORD, &var4))
+                (!sa1 || nac->Put(pInInstClass, DNSSRCHORD, &var3)) &&
+                (!sa2 || nac->Put(pInInstClass, DNSDMSUFSRCHORD, &var4)))
             {
                 int ret = 0;
                 if (nac->ExecMethod(pInInstClass, ENDNS_METHOD, &ret, false))
@@ -1315,10 +1358,16 @@ bool ConfigRead::EnableDNS(AdapterConfig const& cfg)
             var3.parray = nullptr;
             var4.vt = VT_EMPTY;
             var4.parray = nullptr;
-            SafeArrayDestroy(sa1);
-            sa1 = nullptr;
-            SafeArrayDestroy(sa2);
-            sa2 = nullptr;
+            if (sa1)
+            {
+                SafeArrayDestroy(sa1);
+                sa1 = nullptr;
+            }
+            if (sa2)
+            {
+                SafeArrayDestroy(sa2);
+                sa2 = nullptr;
+            }
             return result;
         }
         if (sa1)
@@ -1440,7 +1489,17 @@ bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
         LogReport(S_OK, L"SetGateWays IPv6 failed");
     }
 
-    if (!cfg.dns_serv_srch_ord.empty() && !cfg.dns_dom_suff_srch_ord.empty() && !EnableDNS(cfg))
+    // EnableDNS applies the host name, the domain and the two
+    // search orders: invoke it when ANY of them was captured, and
+    // let it omit the parameters that were not - an omitted
+    // in-parameter leaves the setting unchanged.  The old gate
+    // required both search orders non-empty, which only ever
+    // passed because an unset record used to parse to a
+    // one-element list of the empty string: an adapter with a
+    // connection-specific DNS domain and no custom suffix list
+    // would have had its domain silently skipped
+    if ((!cfg.dns_serv_srch_ord.empty() || !cfg.dns_dom_suff_srch_ord.empty() ||
+         !cfg.dns_dom.empty() || !cfg.dns_host_name.empty()) && !EnableDNS(cfg))
     {
         bOK = false;
         LogReport(S_OK, L"EnableDNS failed");
@@ -1877,11 +1936,14 @@ bool ConfigRead::Run()
 
     while (cf->ReadLine(line))
     {
-        // SplitStringAsVector consumes the line while parsing it, so
-        // blankness must be decided on the original record: a blank
-        // line neither counts as content (a whitespace-only file is
-        // rejected like an empty one) nor consumes the first-record
-        // check that guards the provenance header
+        // Blankness is decided on the original record, before the
+        // split: a blank line neither counts as content (a
+        // whitespace-only file is rejected like an empty one) nor
+        // consumes the first-record check that guards the
+        // provenance header.  The split itself is non-consuming
+        // (its parameter is a const reference), so the line stays
+        // intact either way - the order is kept from the original
+        // fix that introduced the check
         const bool blank = (line.find_first_not_of(L" \t") ==
             std::wstring::npos);
         std::vector<std::wstring> params;
@@ -2053,8 +2115,9 @@ bool ConfigRead::Run()
                     // alone, never the routes
                     int ifindex = 0;
                     bool ifindex_ok = true;
-                    if (!adapters[i].routes.empty() ||
-                        HasStaticIpv6Address(adapters[i]))
+                    const bool has_routes = !adapters[i].routes.empty();
+                    const bool has_static_ipv6 = HasStaticIpv6Address(adapters[i]);
+                    if (has_routes || has_static_ipv6)
                     {
                         ifindex = nac->GetIntProperty(IFINDEX);
                         ifindex_ok = !nac->IsReadFailed();
@@ -2068,9 +2131,13 @@ bool ConfigRead::Run()
                             // revisits the adapter - the IP settings
                             // are applied below regardless
                             LogReport(S_OK, L"Cannot read the interface index "
-                                     L"of mac=%ws, retrying the routes and the "
-                                     L"static IPv6 addresses in the next attempt",
-                                     mac.c_str());
+                                     L"of mac=%ws, retrying %ws in the next "
+                                     L"attempt",
+                                     mac.c_str(),
+                                     (has_routes && has_static_ipv6) ?
+                                         L"the routes and the static IPv6 addresses" :
+                                         (has_routes ? L"the routes" :
+                                          L"the static IPv6 addresses"));
                         }
                     }
                     if (!adapters[i].ip_settings_applied)
@@ -2153,16 +2220,24 @@ bool ConfigRead::Run()
         {
             // An adapter can reach this point with its IP settings
             // already applied: the interface-index read failed on
-            // every attempt, so only its routes stayed pending.
-            // Say which half is missing - a blanket "not restored"
-            // would send whoever reads the log to reconfigure an
-            // adapter whose IP configuration is already back
+            // every attempt, so only its routes or its static IPv6
+            // addresses stayed pending.  Say which half is missing -
+            // a blanket "not restored" would send whoever reads the
+            // log to reconfigure an adapter whose IP configuration
+            // is already back, and a blanket "routes" would send
+            // them hunting for routes an adapter without any never
+            // had
             if (adapters[i].ip_settings_applied)
             {
-                LogReport(S_OK, L"ERROR: routes of adapter mac=%ws svc=%ws "
+                LogReport(S_OK, L"ERROR: %ws of adapter mac=%ws svc=%ws "
                          L"not restored after %d attempts (the IP settings "
                          L"were applied; see the restoration summary for "
                          L"their outcome)",
+                         (!adapters[i].routes.empty() &&
+                          HasStaticIpv6Address(adapters[i])) ?
+                             L"routes and static IPv6 addresses" :
+                             (!adapters[i].routes.empty() ? L"routes" :
+                              L"static IPv6 addresses"),
                          adapters[i].mac_addr.c_str(),
                          adapters[i].srvc_name.c_str(),
                          RESTORE_MAX_RETRIES);
