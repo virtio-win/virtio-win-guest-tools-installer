@@ -443,6 +443,48 @@ int ManagementClass::GetIntProperty(std::wstring const& propName)
     return 0;
 }
 
+int ManagementClass::GetUint8Property(std::wstring const& propName)
+{
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
+    if (m_pclsObj != NULL)
+    {
+        CComVariant var_val;
+        HRESULT hr;
+
+        hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
+        if (SUCCEEDED(hr) && (var_val.vt == VT_UI1))
+        {
+            return (int)var_val.bVal;
+        }
+        // The read failed or returned a type other than VT_UI1:
+        // the returned 0 is a default, not a real value, and a caller
+        // that feeds it into a filter or a record would read a failed
+        // read as data (see GetIntProperty for the same contract)
+        m_bReadFailed = true;
+        // Log the actual cause: this branch is a read failure, not a
+        // null-object problem, and the generic message below would
+        // point whoever reads the log at the wrong thing
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
+        }
+        else
+        {
+            LogReport(S_OK, L"%ws %ws is not a VT_UI1 value (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
+        }
+        return 0;
+    }
+
+    m_bReadFailed = true;
+    LogReport(S_OK, L"%ws m_pclsObj = NULL for %ws",
+             WFUNCTION, propName.c_str());
+    return 0;
+}
+
 long ManagementClass::GetLongProperty(std::wstring const& propName)
 {
     // Cleared per call so the flag always reflects the most recent

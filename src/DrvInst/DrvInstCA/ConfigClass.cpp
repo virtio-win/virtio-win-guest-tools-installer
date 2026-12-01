@@ -145,6 +145,31 @@ bool ConfigWrite::Run()
         }
     }
 
+    // The manually configured IPv6 addresses are collected through
+    // the NetTCPIP provider before the adapter loop, keyed by the
+    // interface index like the routes: the legacy block saves the
+    // address list only of a statically configured IPv4 adapter
+    // (bStaticIP below), so an adapter that leases its IPv4 address
+    // by DHCP would lose a manually configured IPv6 address -
+    // static-ness is a per-family property.  A failed collection
+    // fails the capture outright, unlike the route collection above
+    // which keeps its partial set: an address is configuration the
+    // machine cannot reconstruct, and an address list silently
+    // shortened by a failed read would restore a subset of the
+    // manual addresses while the file still claims a complete
+    // capture - the same discipline as the IPAddress array reads of
+    // the static block.  Save retries the whole capture; on persistent
+    // failure Save discards the staged file, so no tagged candidate is
+    // ever published - the best-effort pre-upgrade backup is then
+    // skipped and the fallback chain applies, while the must-succeed
+    // uninstall save reports the failure to MSI
+    std::map<int, std::vector<Ipv6AddressConfig> > manual_v6;
+
+    if (!CollectManualIPv6Addresses(manual_v6))
+    {
+        return false;
+    }
+
     if (nac->GetInstances())
     {
         while (nac->MoveNext())
@@ -199,22 +224,27 @@ bool ConfigWrite::Run()
                 bool ifindex_ok = !nac->IsReadFailed();
                 if (!ifindex_ok)
                 {
-                    // The interface index is unknown, so the routes of
-                    // this adapter cannot be looked up below: its IP
-                    // configuration is more important, and the
-                    // collection retry above covers route-level
-                    // failures only. Log the loss instead of dropping
-                    // it silently.
+                    // The interface index is unknown, so the routes and
+                    // the manual IPv6 addresses of this adapter cannot
+                    // be looked up below: its IP configuration is more
+                    // important, and the collection retry above covers
+                    // route-level failures only. Log the loss instead
+                    // of dropping it silently.
                     LogReport(S_OK, L"Failed to read the interface index "
-                             L"of mac=%ws, cannot attach its routes",
+                             L"of mac=%ws, cannot attach its routes or "
+                             L"manual IPv6 addresses",
                              nac->GetStringProperty(MACADDR).c_str());
                 }
-                // Never look the routes up by the read-failure default
-                // 0: as far as this capture can tell, an adapter with
-                // an unknown index owns no routes
+                // Never look the routes or the manual IPv6 addresses up
+                // by the read-failure default 0: as far as this capture
+                // can tell, an adapter with an unknown index owns
+                // neither
                 std::map<int, std::vector<RouteConfig> >::const_iterator it =
                     ifindex_ok ? routes.find(ifindex) : routes.end();
                 bool hasRoutes = (it != routes.end() && !it->second.empty());
+                std::map<int, std::vector<Ipv6AddressConfig> >::const_iterator v6it =
+                    ifindex_ok ? manual_v6.find(ifindex) : manual_v6.end();
+                bool hasManualV6 = (v6it != manual_v6.end() && !v6it->second.empty());
                 // IPEnabled is only set for IPv4-bound adapters, but
                 // IPv6-only adapters can still own static routes.
                 // Both reads always run: the old expression
@@ -246,20 +276,21 @@ bool ConfigWrite::Run()
                     bStaticIP = true;
                 }
 
-                if (!bStaticIP && !hasRoutes)
+                if (!bStaticIP && !hasRoutes && !hasManualV6)
                 {
                     // DHCP-enabled and IPv6-only adapters don't need
-                    // their IP settings saved, but they still can own
-                    // static routes.  With an unreadable interface
-                    // index such routes cannot be attached, so the
-                    // adapter is dropped as a whole - say so, the
-                    // index-read failure above does not mention it.
+                    // their IPv4 settings saved, but they still can
+                    // own static routes and manually configured IPv6
+                    // addresses.  With an unreadable interface index
+                    // neither can be attached, so the adapter is
+                    // dropped as a whole - say so, the index-read
+                    // failure above does not mention it.
                     if (!ifindex_ok)
                     {
                         LogReport(S_OK, L"Skipping mac=%ws without static IP "
                                  L"settings: its interface index is "
-                                 L"unreadable, so any routes it owns are "
-                                 L"not saved either",
+                                 L"unreadable, so any routes or manual IPv6 "
+                                 L"addresses it owns are not saved either",
                                  nac->GetStringProperty(MACADDR).c_str());
                     }
                     continue;
@@ -381,6 +412,28 @@ bool ConfigWrite::Run()
                     cf->WriteLine(INTEGER_FORMAT, DNSWINSRES, VT_BOOL, nac->GetBoolProperty(DNSWINSRES));
                     cf->WriteLine(STRING_FORMAT, DNSSRCHORD, VT_ARRAY | VT_BSTR, dns_servers.c_str());
                     cf->WriteLine(INTEGER_FORMAT, INDX, VT_I4, nac->GetIntProperty(INDX));
+                }
+
+                // The manual IPv6 addresses are saved for every
+                // adapter that has them, independently of the
+                // static-IPv4 block above: the records are the only
+                // carrier of a manual IPv6 address on an adapter
+                // whose IPv4 is leased (no legacy block is written
+                // for it), while on a statically configured adapter
+                // the same address also rides the IPAddress array of
+                // the block above - the reader dedups the two sources
+                // (ProcessIpv6Addr), because MSFT_NetIPAddress::Create
+                // is not idempotent and the restore must assign each
+                // address exactly once
+                if (v6it != manual_v6.end())
+                {
+                    for (size_t i = 0; i < v6it->second.size(); i++)
+                    {
+                        std::wstring value = v6it->second[i].address +
+                            IPV6ADDR_DELIM +
+                            std::to_wstring(v6it->second[i].prefix_length);
+                        cf->WriteLine(STRING_FORMAT, IPV6ADDR, VT_BSTR, value.c_str());
+                    }
                 }
 
                 if (it != routes.end())
@@ -687,6 +740,113 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
     return true;
 }
 
+// The manually configured IPv6 addresses, collected by origin through
+// the NetTCPIP provider (the same MSFT_NetIPAddress class the restore
+// assigns them with) and keyed by the interface index, like the
+// routes.  The origin filter is the guard in both directions: an
+// address is kept exactly when PrefixOrigin is Manual, so the
+// SLAAC/router-advertisement, DHCPv6 and link-local (WellKnown)
+// addresses the stack re-creates on its own are never captured, and
+// nothing manually configured is missed.  A failed read or a failed
+// enumeration fails the collection - never an empty list as data (an
+// address list silently shortened by a failed read would restore a
+// subset while the file claims completeness); the caller then fails
+// the capture and Save retries it as a whole
+bool ConfigWrite::CollectManualIPv6Addresses(std::map<int, std::vector<Ipv6AddressConfig> >& addresses)
+{
+    ManagementClass netaddr(NETIPADDR_CLASS, NETROUTE_NAMESPACE);
+
+    if (!netaddr.GetInstances())
+    {
+        LogReport(S_OK, L"Cannot enumerate %ws instances", NETIPADDR_CLASS);
+        return false;
+    }
+
+    int total = 0;
+    bool read_failed = false;
+
+    while (netaddr.MoveNext())
+    {
+        int origin = netaddr.GetIntProperty(PREFIXORIGIN);
+        if (netaddr.IsReadFailed())
+        {
+            // A failed origin read must not read as "not manual": the
+            // address would be dropped from the capture while the file
+            // still looks complete
+            LogReport(S_OK, L"Failed to read the prefix origin of an "
+                     L"address, skipping it");
+            read_failed = true;
+            continue;
+        }
+
+        if (origin != PREFIX_ORIGIN_MANUAL)
+        {
+            continue;
+        }
+
+        std::wstring address = netaddr.GetStringProperty(IPADDR);
+        if (netaddr.IsReadFailed())
+        {
+            LogReport(S_OK, L"Failed to read the %ws of a manual address, "
+                     L"skipping it", IPADDR);
+            read_failed = true;
+            continue;
+        }
+
+        // The family test on the address text: an IPv6 address always
+        // contains a colon and an IPv4 one never does - the same
+        // discriminator the route restore uses for an empty next hop.
+        // A manual IPv4 address stays on the bStaticIP-gated IPv4
+        // path: capturing it here would re-apply a static IPv4
+        // address to an adapter whose IPv4 is leased, exactly what
+        // the per-family split forbids
+        if (address.find(L':') == std::wstring::npos)
+        {
+            continue;
+        }
+
+        // PrefixLength is the CA's first CIM uint8 property: it
+        // arrives as VT_UI1, the one integer width GetIntProperty
+        // rejects, so it has its own reader (see GetUint8Property)
+        int prefix = netaddr.GetUint8Property(PREFIXLEN);
+        if (netaddr.IsReadFailed())
+        {
+            LogReport(S_OK, L"Failed to read the %ws of the IPv6 address "
+                     L"%ws, skipping it", PREFIXLEN, address.c_str());
+            read_failed = true;
+            continue;
+        }
+
+        int ifindex = netaddr.GetIntProperty(IFINDEX);
+        if (netaddr.IsReadFailed())
+        {
+            LogReport(S_OK, L"Failed to read the %ws of the IPv6 address "
+                     L"%ws, skipping it", IFINDEX, address.c_str());
+            read_failed = true;
+            continue;
+        }
+
+        Ipv6AddressConfig ac;
+        ac.address = address;
+        ac.prefix_length = (unsigned int)prefix;
+        addresses[ifindex].push_back(ac);
+        ++total;
+        LogReport(S_OK, L"Found a manual IPv6 address %ws/%d on interface %d",
+                 address.c_str(), prefix, ifindex);
+    }
+
+    if (netaddr.IsEnumFailed() || read_failed)
+    {
+        LogReport(S_OK, L"The manual IPv6 address collection is incomplete "
+                 L"after a partial enumeration or a failed property read");
+        return false;
+    }
+
+    LogReport(S_OK, L"Collected %d manual IPv6 address(es)", total);
+
+    return true;
+}
+
 ConfigRead::ConfigRead(const PCWSTR filename, const PCWSTR upgradeId) : Config(filename)
 {
     if (upgradeId != nullptr)
@@ -830,12 +990,83 @@ bool ConfigRead::ProcessString(std::vector<std::wstring>& vector)
     {
         return ProcessRoute(vector);
     }
+    else if (method == IPV6ADDR)
+    {
+        return ProcessIpv6Addr(vector);
+    }
     else
     {
         return false;
     }
 
     return true;
+}
+
+// A saved IPv6 subnet prefix, validated exactly - the writer stores
+// WMI's own IPSubnet value for an IPv6 address and the prefix length
+// of an IPV6ADDR record, both a prefix length ("64"), and a damaged
+// value must be rejected rather than numeric-prefix-accepted:
+// _wtoi("64junk") would silently create the address with the
+// prefix 64
+static bool ParsePrefixLength(std::wstring const& value, unsigned int& prefix)
+{
+    if (value.empty() || (value.size() > 3))
+    {
+        return false;
+    }
+    unsigned int parsed = 0;
+    for (size_t i = 0; i < value.size(); i++)
+    {
+        const wchar_t c = value[i];
+        if ((c < L'0') || (c > L'9'))
+        {
+            return false;
+        }
+        parsed = (parsed * 10) + (unsigned int)(c - L'0');
+    }
+    if ((parsed < 1) || (parsed > 128))
+    {
+        return false;
+    }
+    prefix = parsed;
+    return true;
+}
+
+// True when the saved IPv6 address list already holds the address,
+// compared case-insensitively: the two sources of the list (the
+// IPAddress array of the legacy block and the IPV6ADDR records) are
+// served by two different WMI providers, which are not guaranteed to
+// spell the same address with the same case - the same divergence the
+// route match key collapses (MakeRouteMatchKey).  The two providers
+// were verified to agree on the full spelling of a manual address
+// (lowercase, compressed, both canonicalizing an uppercase expanded
+// input identically) on a live guest, so the case fold is the
+// remaining insurance, not a workaround for a known divergence
+static bool Ipv6AddressSaved(std::vector<std::wstring> const& list,
+                             std::wstring const& address)
+{
+    for (size_t i = 0; i < list.size(); i++)
+    {
+        const std::wstring& saved = list[i];
+        if (saved.size() != address.size())
+        {
+            continue;
+        }
+        bool equal = true;
+        for (size_t j = 0; j < saved.size(); j++)
+        {
+            if (towlower(saved[j]) != towlower(address[j]))
+            {
+                equal = false;
+                break;
+            }
+        }
+        if (equal)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
@@ -913,6 +1144,71 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
     rc.metric = metric;
 
     cur.routes.push_back(rc);
+
+    return true;
+}
+
+// An IPV6ADDR record holds one manually configured IPv6 address,
+// 'address/prefix' (see IPV6ADDR in ConfigClass.h).  The validation
+// follows the route records: the field count, the non-empty address
+// and the prefix length must match what the writer emits exactly, or
+// the record is damage - the flag refuses a tagged candidate
+// wholesale, a legacy file drops the record.  A record the writer
+// does emit whose address the saved list already holds is NOT damage:
+// a statically configured IPv4 adapter's manual IPv6 address rides
+// both the IPAddress array of the legacy block and the IPV6ADDR
+// records by design, so the duplicate is dropped without feeding the
+// parse-failure flag - the entry the array saved stays, and the
+// restore assigns the address once (MSFT_NetIPAddress::Create is not
+// idempotent).  The one shape the writer never emits that takes the
+// same path is the same address twice among the IPV6ADDR records
+// themselves: the outcome is identical to the intended state either
+// way, so it is folded into the same informational drop.  The dedup
+// runs in the writer's emission order (the IPAddress array precedes
+// the IPV6ADDR records of a block); the reverse order is not a shape
+// the writer emits, and its duplicate address fails loudly at
+// restore (Create of an address the interface already has) instead
+// of silently
+bool ConfigRead::ProcessIpv6Addr(std::vector<std::wstring>& vector)
+{
+    std::vector<std::wstring> fields = SplitStringAsVector(vector[2], IPV6ADDR_DELIM);
+
+    // The writer emits exactly two fields - the address and its
+    // prefix length - so a record with any other field count was not
+    // produced by it: damage or tampering, not a shorter variant of
+    // a valid record
+    if ((fields.size() != 2) || fields[0].empty())
+    {
+        LogReport(S_OK, L"Skipping a malformed %ws record '%ws'",
+                 IPV6ADDR, vector[2].c_str());
+        m_route_parse_failed = true;
+        return false;
+    }
+
+    unsigned int prefix = 0;
+    if (!ParsePrefixLength(fields[1], prefix))
+    {
+        LogReport(S_OK, L"Skipping an %ws record with an invalid prefix "
+                 "length '%ws'", IPV6ADDR, vector[2].c_str());
+        m_route_parse_failed = true;
+        return false;
+    }
+
+    if (Ipv6AddressSaved(cur.ipv6_addr, fields[0]))
+    {
+        LogReport(S_OK, L"The manual IPv6 address %ws is already in the "
+                 "saved address list, keeping the saved entry",
+                 fields[0].c_str());
+        return true;
+    }
+
+    // The address and its prefix join the same index-paired lists the
+    // IPAddress/IPSubnet arrays of the legacy block fill, so the
+    // restore path is shared: RestoreIPv6Addresses assigns every
+    // non-link-local entry through the NetTCPIP provider, whichever
+    // source saved it
+    cur.ipv6_addr.push_back(fields[0]);
+    cur.ipv6_subnet.push_back(std::to_wstring(prefix));
 
     return true;
 }
@@ -1062,6 +1358,7 @@ static bool RecordTypeMatches(const std::wstring& name, int type)
         { DNSHOSTNAME, VT_BSTR },
         { SRVSNAME, VT_BSTR },
         { ROUTE, VT_BSTR },
+        { IPV6ADDR, VT_BSTR },
         { IPCONMET, VT_I4 },
         { INDX, VT_I4 },
         { DHCPEN, VT_BOOL },
@@ -1530,35 +1827,6 @@ bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
     return true;
 }
 
-// A saved IPv6 subnet prefix, validated exactly - the writer stores
-// WMI's own IPSubnet value for an IPv6 address, a prefix length
-// ("64"), and a damaged value must be rejected rather than
-// numeric-prefix-accepted: _wtoi("64junk") would silently create
-// the address with the prefix 64
-static bool ParsePrefixLength(std::wstring const& value, unsigned int& prefix)
-{
-    if (value.empty() || (value.size() > 3))
-    {
-        return false;
-    }
-    unsigned int parsed = 0;
-    for (size_t i = 0; i < value.size(); i++)
-    {
-        const wchar_t c = value[i];
-        if ((c < L'0') || (c > L'9'))
-        {
-            return false;
-        }
-        parsed = (parsed * 10) + (unsigned int)(c - L'0');
-    }
-    if ((parsed < 1) || (parsed > 128))
-    {
-        return false;
-    }
-    prefix = parsed;
-    return true;
-}
-
 // True when the saved IPv6 address list holds an entry the restore
 // applies: a static address, not an autoconfigured link-local one
 bool ConfigRead::HasStaticIpv6Address(AdapterConfig const& cfg)
@@ -1595,11 +1863,14 @@ bool ConfigRead::RestoreIPv6Addresses(AdapterConfig& cfg, int ifIndex)
     // address: they are generated per interface and cannot be
     // statically assigned, so Create would reject them - an
     // adapter with a real static IPv6 address alongside its
-    // link-local still gets the real one restored.  The capture
-    // saves them - the file keeps the full fidelity of the
+    // link-local still gets the real one restored.  The legacy
+    // capture saves them - the file keeps the full fidelity of the
     // adapter's address list - and files written by earlier
     // versions carry them too: the skip lives here, where the file
-    // is consumed
+    // is consumed.  The IPV6ADDR records cannot carry one unless a
+    // link-local was manually assigned (their capture filters by
+    // origin), but they share these lists with the legacy array, so
+    // the skip guards both sources
     std::wstring skipped;
     for (size_t i = 0; i < cfg.ipv6_addr.size(); i++)
     {

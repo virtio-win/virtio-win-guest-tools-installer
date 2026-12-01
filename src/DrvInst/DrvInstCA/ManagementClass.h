@@ -49,6 +49,17 @@ public:
     std::wstring GetStringProperty(std::wstring const& propName);
     bool GetBoolProperty(std::wstring const& propName);
     int GetIntProperty(std::wstring const& propName);
+    // A CIM uint8 property: WMI marshals every UNSIGNED integer width
+    // up to 32 bits into VT_I4 (verified on the live NetTCPIP
+    // provider: MSFT_NetRoute.RouteMetric and
+    // MSFT_NetIPAddress.PrefixOrigin, both uint16 in the MOF, arrive
+    // as VT_I4) EXCEPT uint8, which arrives as VT_UI1 - the one
+    // unsigned integer width GetIntProperty's VT_I4 test rejects.
+    // The first uint8 property the CA reads is
+    // MSFT_NetIPAddress.PrefixLength (verified on a Server 2025
+    // guest: VT_UI1, value 64), so it gets its own reader with the
+    // same read-failure contract as the other getters
+    int GetUint8Property(std::wstring const& propName);
     long GetLongProperty(std::wstring const& propName);
     std::wstring GetSafeArrayProperty(std::wstring const& propName);
 

@@ -113,6 +113,48 @@ const PCWSTR NETIPADDR_CLASS = _TEXT("MSFT_NetIPAddress");
 const PCWSTR PREFIXLEN = _TEXT("PrefixLength");
 const PCWSTR CREATE_ADDRESS_METHOD = _TEXT("Create");
 
+// The capture-side origin filter: MSFT_NetIPAddress.PrefixOrigin
+// reports Manual (1) exactly for a statically configured address
+// (verified on a live guest alongside the variant types: 1 for
+// New-NetIPAddress entries, 2 WellKnown for the autoconfigured
+// link-local, 3 Dhcp for a leased address, 4 RouterAdvertisement
+// for a SLAAC one).  The origin is the guard in both directions:
+// only a manual address is captured, so nothing the stack
+// re-creates on its own is ever saved, and nothing manually
+// configured is ever missed
+const PCWSTR PREFIXORIGIN = _TEXT("PrefixOrigin");
+const int PREFIX_ORIGIN_MANUAL = 1;
+
+// The manual IPv6 addresses are saved as IPV6ADDR records, one per
+// address, 'address/prefix' (CIDR notation - '/' occurs in neither
+// component, so the pair is unambiguous).  They are written for
+// every adapter that has them, independently of the static-IPv4
+// block: an adapter can lease its IPv4 address by DHCP and still
+// carry a manually configured IPv6 address, and static-ness is a
+// per-family property - the IPv4 records stay exactly as they are
+// (serialized only for statically configured IPv4 adapters), so a
+// leased IPv4 address is never captured and never re-applied as
+// static.  For a statically configured IPv4 adapter the same manual
+// address also rides the IPAddress array of the legacy block (the
+// source the current readers restore through the same NetTCPIP
+// path), so the reader dedups the two sources against each other
+// (ProcessIpv6Addr).
+//
+// Cross-version, deliberately asymmetric like the 4-field route
+// record (see ROUTE_ACTIVE_FLAG above): the stock reader drops an
+// unknown VT_BSTR record silently, so a file with IPV6ADDR records
+// degrades to its legacy content there, while the exact-shape
+// readers (every build since the record-validation fix) reject a
+// tagged candidate that carries the unknown record as a whole -
+// downgrading to such a build loses the pre-upgrade backup's
+// restoration when it holds a manual IPv6 address (the legacy
+// fallback may be unreachable under a custom INSTALLERDIR).  That
+// is accepted over the alternative of not saving the manual IPv6
+// addresses of DHCP adapters at all, which loses them on every
+// upgrade - the defect this record exists to fix
+const PCWSTR IPV6ADDR = _TEXT("IPV6ADDR");
+const PCWSTR IPV6ADDR_DELIM = _TEXT("/");
+
 // The NetTCPIP provider writes a route created without an explicit
 // PolicyStore to both the active and the persistent store ('route add
 // -p' semantics); an explicit store scopes the creation to it (and
@@ -158,6 +200,16 @@ struct RouteConfig
     bool restored = false;
 };
 
+// A manually configured IPv6 address, captured by origin through the
+// NetTCPIP provider (see CollectManualIPv6Addresses): the address
+// and its prefix length are saved as a pair, exactly the two values
+// MSFT_NetIPAddress::Create needs to assign it back
+struct Ipv6AddressConfig
+{
+    std::wstring address;
+    unsigned int prefix_length = 0;
+};
+
 class ConfigWrite : public Config
 {
 public:
@@ -172,6 +224,7 @@ public:
     bool Run();
 private:
     bool CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& routes);
+    bool CollectManualIPv6Addresses(std::map<int, std::vector<Ipv6AddressConfig> >& addresses);
     std::wstring upgrade_id;
 };
 
@@ -236,6 +289,7 @@ protected:
     bool ProcessInteger(std::vector<std::wstring>& vector);
     bool ProcessString(std::vector<std::wstring>& vector);
     bool ProcessRoute(std::vector<std::wstring>& vector);
+    bool ProcessIpv6Addr(std::vector<std::wstring>& vector);
     bool ProcessBoolean(std::vector<std::wstring>& vector);
     bool ProcessArrayOfStrings(std::vector<std::wstring>& vector);
     bool ProcessParametesAsVector(std::vector<std::wstring>& vector);
