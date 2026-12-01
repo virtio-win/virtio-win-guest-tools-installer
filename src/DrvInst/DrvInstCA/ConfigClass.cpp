@@ -1400,6 +1400,27 @@ bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
                  L"interface and cannot be statically assigned",
                  skipped.c_str(), cfg.mac_addr.c_str());
     }
+    if (cfg.ipv6_subnet.size() > cfg.ipv6_addr.size())
+    {
+        // A subnet prefix with no paired address cannot be applied
+        // by anyone: the writer saves the two arrays index-paired,
+        // so an unpaired tail is damage.  It is dropped either way -
+        // say so instead of letting it vanish silently, in the same
+        // style as the skipped addresses above
+        std::wstring unpaired;
+        for (size_t i = cfg.ipv6_addr.size(); i < cfg.ipv6_subnet.size(); i++)
+        {
+            if (!unpaired.empty())
+            {
+                unpaired += L", ";
+            }
+            unpaired += cfg.ipv6_subnet[i];
+        }
+        LogReport(S_OK, L"Not applying the IPv6 subnet prefix(es) %ws of "
+                 L"mac=%ws: no address is paired with them in the saved "
+                 L"configuration",
+                 unpaired.c_str(), cfg.mac_addr.c_str());
+    }
 
     if (!ipv6_addr.empty() && !EnableStatic(ipv6_addr, ipv6_subnet))
     {
