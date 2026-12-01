@@ -1302,7 +1302,17 @@ bool ConfigRead::EnableDNS(AdapterConfig const& cfg)
         // each array is only put when the capture saved one: an
         // unset search order must not be re-applied as an array
         // (before the unset-record parse fix it reached this call
-        // as a one-element array of the empty string)
+        // as a one-element array of the empty string).  Verified
+        // on every supported platform (Server 2025, Windows 10,
+        // Server 2016): the provider declares EnableDNS but
+        // rejects an instance-path invocation with 'Invalid
+        // method', and this call goes through the class path (the
+        // pre-existing RHEL-277333 divergence), which succeeds
+        // vacuously and applies nothing - so on the supported
+        // platforms no DNS setting can change here regardless of
+        // which parameters are put, and the omitted-parameter
+        // convention above matters only where the method is
+        // actually implemented
         SAFEARRAY* sa1 = nullptr;
         SAFEARRAY* sa2 = nullptr;
         if ((cfg.dns_serv_srch_ord.empty() ||
