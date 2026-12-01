@@ -939,6 +939,29 @@ bool ConfigRead::ProcessBoolean(std::vector<std::wstring>& vector)
     return true;
 }
 
+// An unset array record carries an empty value, and the split of an
+// empty value yields the empty string as its single entry: the
+// empty-string element passes the !empty() guards of the restore
+// and reaches WMI as a value (SetGateWays with an empty default
+// gateway fails with the error code 71 on every adapter whose
+// gateways were simply unset).  An entry that is empty is not a
+// value, it is the absence of one - drop it, so an unset record
+// parses to an empty list and the restore skips the call entirely
+static void DropEmptyElements(std::vector<std::wstring>& list)
+{
+    for (size_t i = 0; i < list.size(); )
+    {
+        if (list[i].empty())
+        {
+            list.erase(list.begin() + i);
+        }
+        else
+        {
+            i++;
+        }
+    }
+}
+
 bool ConfigRead::ProcessArrayOfStrings(std::vector<std::wstring>& vector)
 {
     std::wstring method(vector[0].c_str());
@@ -947,24 +970,32 @@ bool ConfigRead::ProcessArrayOfStrings(std::vector<std::wstring>& vector)
     {
         cur.ipv4_addr = SplitStringAsVector(vector[2], STRING_DELIM, SplitType::Ipv4);
         cur.ipv6_addr = SplitStringAsVector(vector[2], STRING_DELIM, SplitType::Ipv6);
+        DropEmptyElements(cur.ipv4_addr);
+        DropEmptyElements(cur.ipv6_addr);
     }
     else if (method == IPSUBNET)
     {
         cur.ipv4_subnet = SplitStringAsVector(vector[2], STRING_DELIM, SplitType::Ipv4);
         cur.ipv6_subnet = SplitStringAsVector(vector[2], STRING_DELIM, SplitType::Ipv6);
+        DropEmptyElements(cur.ipv4_subnet);
+        DropEmptyElements(cur.ipv6_subnet);
     }
     else if (method == DEFIPGW)
     {
         cur.ipv4_def_gw = SplitStringAsVector(vector[2], STRING_DELIM, SplitType::Ipv4);
         cur.ipv6_def_gw = SplitStringAsVector(vector[2], STRING_DELIM, SplitType::Ipv6);
+        DropEmptyElements(cur.ipv4_def_gw);
+        DropEmptyElements(cur.ipv6_def_gw);
     }
     else if (method == DNSDMSUFSRCHORD)
     {
         cur.dns_dom_suff_srch_ord = SplitStringAsVector(vector[2], STRING_DELIM);
+        DropEmptyElements(cur.dns_dom_srch_ord);
     }
     else if (method == DNSSRCHORD)
     {
         cur.dns_serv_srch_ord = SplitStringAsVector(vector[2], STRING_DELIM);
+        DropEmptyElements(cur.dns_serv_srch_ord);
     }
     else
     {
