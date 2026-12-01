@@ -1026,7 +1026,7 @@ bool ConfigRead::ProcessArrayOfStrings(std::vector<std::wstring>& vector)
     else if (method == DNSDMSUFSRCHORD)
     {
         cur.dns_dom_suff_srch_ord = SplitStringAsVector(vector[2], STRING_DELIM);
-        DropEmptyElements(cur.dns_dom_srch_ord);
+        DropEmptyElements(cur.dns_dom_suff_srch_ord);
     }
     else if (method == DNSSRCHORD)
     {
