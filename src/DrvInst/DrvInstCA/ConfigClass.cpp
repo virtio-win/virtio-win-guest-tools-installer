@@ -2099,11 +2099,20 @@ std::wstring ConfigRead::PendingIpv6AddressList(AdapterConfig const& cfg)
 // stack just autoconfigured, which is reported as a restoration
 // failure after the retries.  The settle window also extends the
 // time the interface index - read from the matched adapter before
-// the restore began - is held before its first use: an interface
-// re-enumerated inside the window makes the creations fail loudly
-// on a stale index (reported, retried, never silent), the same
-// accepted exposure the creation retries already had, widened by
-// the settle
+// the restore began - is held before its first use.  An interface
+// re-enumerated inside the window leaves the index retired: the
+// creations then fail loudly on it (reported, retried, never
+// silent) - the same accepted exposure the creation retries always
+// had, widened by the settle.  The narrower SILENT mode needs the
+// retired index to be reused by another arriving adapter inside
+// the window and one of that adapter's live addresses to collide
+// with a saved one: the view read through the stale index would
+// then settle the saved address as stack-owned with a wrong
+// justification, and the manual address would be neither created
+// nor reported.  Both conditions together are strictly rarer than
+// the conceded index-change window the capture side already
+// accepts, which is why this residual is documented rather than
+// closed
 bool ConfigRead::SkipStackOwnedIPv6Addresses(AdapterConfig& cfg, int ifIndex)
 {
     LogReport(S_OK, L"Waiting %lu ms for the IPv6 autoconfiguration of "
