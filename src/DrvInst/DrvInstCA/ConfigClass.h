@@ -139,16 +139,17 @@ const int PREFIX_ORIGIN_MANUAL = 1;
 // array that holds the stack-autoconfigured addresses of the
 // adapter (SLAAC, DHCPv6) just as much as the manual ones, because
 // Win32_NetworkAdapterConfiguration reports the whole list.  The
-// restore therefore splits its sources by the upgrade id header
-// (see ConfigRead::m_has_header): a tagged file restores its manual
-// IPv6 addresses from these records alone and never consults the
-// array's IPv6 entries (an empty record set means the capture
-// deliberately found no manual address), while a headerless file -
-// the legacy uninstall save of this writer, or any file written by
-// an earlier version - dedups the two sources against each other
-// (ProcessIpv6Addr) and classifies the merged list against the live
-// interface at restore time (SkipStackOwnedIPv6Addresses), because
-// a file without the header never recorded an origin.
+// restore therefore splits its sources by the format marker below
+// (V6FORMAT, see ConfigRead::m_v6_origin_format): a marker file
+// restores its manual IPv6 addresses from these records alone and
+// never consults the array's IPv6 entries (an empty record set
+// means the capture deliberately found no manual address), while a
+// file without the marker - written by any earlier version,
+// including the builds that introduced these records without it -
+// dedups the two sources against each other (ProcessIpv6Addr) and
+// classifies the merged list against the live interface at restore
+// time (SkipStackOwnedIPv6Addresses), because a file without the
+// marker never recorded an origin.
 //
 // Cross-version, deliberately asymmetric like the 4-field route
 // record (see ROUTE_ACTIVE_FLAG above): the stock reader drops an
@@ -164,6 +165,66 @@ const int PREFIX_ORIGIN_MANUAL = 1;
 // upgrade - the defect this record exists to fix
 const PCWSTR IPV6ADDR = _TEXT("IPV6ADDR");
 const PCWSTR IPV6ADDR_DELIM = _TEXT("/");
+
+// The format marker record, 'V6Format<TAB>3<TAB>1': written
+// unconditionally as the record right after the optional UpgradeId
+// header of EVERY capture this writer takes - including a capture
+// that finds no manual IPv6 address (the zero-manual case) and the
+// headerless legacy uninstall save, which passes an empty upgrade
+// id.  The upgrade id header cannot serve as the new-vs-legacy
+// discriminator precisely because of that save: a new capture can
+// be headerless, and in the zero-manual case it would be
+// indistinguishable from a legacy file.  The marker is what the
+// restore keys its IPv6 source decision on (ConfigRead::
+// m_v6_origin_format): a marker file's manual IPv6 addresses are
+// the origin-qualified IPV6ADDR records alone (or the explicit
+// IPV6UNKNOWN record, or neither - deliberately none), while a
+// markerless file restores through the legacy live-presence
+// heuristic instead.
+//
+// The marker is a structural record like the provenance header:
+// exact shape (record name, VT_I4, the value 1), prologue position
+// (before any adapter content), at most one.  Any other shape of a
+// record with this name - including a value this reader does not
+// know, i.e. a newer format whose semantics it must not guess -
+// skips the candidate file outright.
+//
+// Cross-version, deliberately asymmetric like the IPV6ADDR record
+// (see above): the stock reader drops an unknown record silently,
+// so a file with the marker degrades to its legacy content there,
+// while the exact-shape readers (every build since the
+// record-validation fix) reject a tagged candidate that carries the
+// unknown record as a whole.  That is accepted over the alternative
+// of a discriminator that misreads a new headerless capture as
+// legacy, which would restore the stack's own addresses as manual
+// configuration - the defect the marker exists to prevent
+const PCWSTR V6FORMAT = _TEXT("V6Format");
+
+// The per-adapter unknown record for the manual IPv6 addresses,
+// 'IPV6UNKNOWN<TAB>3<TAB>1', written in place of the IPV6ADDR
+// records inside the adapter block (right after its MACAddress
+// record, before the legacy block, so the reader knows the state
+// before the block's arrays arrive): it is emitted whenever the
+// capture could not determine an adapter's manual IPv6 addresses -
+// the adapter's interface index was unreadable, so the collected
+// addresses cannot be attached to its block, or the collection
+// query itself failed after its retries, which leaves the state
+// unknown for every adapter of that capture.  The record keeps
+// "unknown" distinguishable from "deliberately none": an adapter
+// with neither the records nor this marker has no manual IPv6
+// address as far as the capture could tell, while an adapter with
+// this marker might have any.  The restore treats unknown as
+// unknown - it classifies whatever unqualified address list the
+// adapter's legacy block carries against the live interface (the
+// same heuristic a markerless file takes) and reports the state,
+// never restoring nothing on the word of a list that was never
+// read.
+//
+// Cross-version: the same asymmetry as the IPV6ADDR record - the
+// stock reader drops it silently, the exact-shape readers reject a
+// tagged candidate carrying it, and a headerless new file degrades
+// to its legacy content on those readers
+const PCWSTR IPV6UNKNOWN = _TEXT("IPV6UNKNOWN");
 
 // The NetTCPIP provider writes a route created without an explicit
 // PolicyStore to both the active and the persistent store ('route add
@@ -277,6 +338,16 @@ struct AdapterConfig
     // reported as a restoration failure either
     std::vector<bool> ipv6_addr_applied;
 
+    // Set by the IPV6UNKNOWN record: the capture could not
+    // determine this adapter's manual IPv6 addresses (an unreadable
+    // interface index, or a failed collection), which is a state
+    // apart from an empty ipv6_addr - "unknown" is never "none".
+    // In a marker file (m_v6_origin_format) it also makes the
+    // legacy block's unqualified IPv6 list a restore source again:
+    // the live-presence heuristic runs on it, exactly as in a
+    // markerless file
+    bool ipv6_unknown = false;
+
     unsigned int ip_conn_metr = 0;
     unsigned int index = 0;
 };
@@ -309,12 +380,14 @@ protected:
     bool ProcessParametesAsVector(std::vector<std::wstring>& vector);
     bool ApplyAdapterConfig(AdapterConfig const& cfg);
     bool RestoreIPv6Addresses(AdapterConfig& cfg, int ifIndex);
-    // The headerless-file live-presence classification of the saved
-    // IPv6 addresses (see RestoreIPv6Addresses): marks every saved
-    // address the live stack already owns as settled.  Returns
+    // The live-presence classification of an unqualified IPv6 list
+    // - a markerless file's, or a marker file's unknown-state
+    // adapter's (see RestoreIPv6Addresses): leaves every saved
+    // address the live stack already owns unchanged (marked
+    // settled, origin and prefix mismatches reported).  Returns
     // false when the live view could not be read after the check's
     // own retries - the caller then creates nothing and reports the
-    // failure, it must never fall back to creating blindly
+    // unknown result, it must never fall back to creating blindly
     bool SkipStackOwnedIPv6Addresses(AdapterConfig& cfg, int ifIndex);
     bool RestoreRoutes(AdapterConfig& cfg, int ifIndex);
 private:
@@ -359,23 +432,28 @@ protected:
     // (UpgradeId) candidate is rejected wholesale, a legacy file
     // only drops the record
     bool m_route_parse_failed = false;
-    // Set once the provenance header has been seen and accepted:
-    // the new-vs-legacy discriminator of the IPv6 address
-    // restoration.  Every capture the writer takes for an upgrade
-    // run writes the header, and no file written by an earlier
-    // version ever has one, so its presence selects the restore
-    // source: a tagged file's manual IPv6 addresses are the
-    // origin-qualified IPV6ADDR records alone, and the IPv6 entries
-    // of the legacy IPAddress array are not parsed into the restore
-    // list at all - an empty record set means the capture
-    // deliberately found no manual address, and the automatic
-    // addresses riding the array are left un-restored by design.  A
-    // headerless file keeps the array-derived list and classifies
-    // it against the live interface instead
-    // (SkipStackOwnedIPv6Addresses).  A tagged file whose header
+    // Set once the V6FORMAT marker record has been seen and
+    // accepted: the new-vs-legacy discriminator of the IPv6 address
+    // restoration.  Every capture this writer takes writes the
+    // marker - the upgrade-run capture with its UpgradeId header
+    // and the headerless legacy uninstall save alike - and no file
+    // written by an earlier version ever has one, so its presence
+    // selects the restore source: a marker file's manual IPv6
+    // addresses are the origin-qualified IPV6ADDR records alone,
+    // and the IPv6 entries of the legacy IPAddress array are not
+    // parsed into the restore list at all (an empty record set
+    // means the capture deliberately found no manual address, and
+    // the automatic addresses riding the array are left un-restored
+    // by design), except for an adapter carrying the IPV6UNKNOWN
+    // record, whose unknown state falls back to the unqualified
+    // list and the live-presence heuristic.  A markerless file -
+    // any file written by an earlier version, the
+    // IPV6ADDR-introducing builds included - keeps the array-derived
+    // list and classifies it against the live interface instead
+    // (SkipStackOwnedIPv6Addresses).  A marker file whose marker
     // record was lost to damage parses as legacy and takes that
     // classification path - the safe direction: a manual address
     // absent from the live interface is still created, and one the
     // stack already owns is still skipped
-    bool m_has_header = false;
+    bool m_v6_origin_format = false;
 };

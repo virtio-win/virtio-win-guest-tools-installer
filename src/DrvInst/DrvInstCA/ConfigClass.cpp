@@ -71,6 +71,14 @@ static const DWORD V6_AUTOCONFIG_SETTLE_MS = 5000;
 static const int V6_LIVE_CHECK_ATTEMPTS = 3;
 static const DWORD V6_LIVE_CHECK_RETRY_DELAY_MS = 1000;
 
+// The manual-IPv6 capture query is retried in place as well: with a
+// persistent failure degrading the capture to the explicit unknown
+// state instead of failing it (see ConfigWrite::Run), the in-place
+// retries are the only transient-failure recovery the collection
+// has - Save no longer sees it fail
+static const int V6_COLLECT_ATTEMPTS = 3;
+static const DWORD V6_COLLECT_RETRY_DELAY_MS = 1000;
+
 Config::Config(const PCWSTR filename)
 {
     nac = nullptr;
@@ -128,6 +136,18 @@ bool ConfigWrite::Run()
         cf->WriteLine(STRING_FORMAT, UPGRADEID, VT_BSTR, upgrade_id.c_str());
     }
 
+    // The format marker, written unconditionally by every capture
+    // this writer takes - the tagged upgrade-run capture and the
+    // headerless legacy uninstall save alike, and a capture that
+    // finds no manual IPv6 address just as much as one that finds
+    // them (see V6FORMAT in ConfigClass.h): the restore keys its
+    // IPv6 source decision on this record, not on the presence of
+    // the provenance header above, precisely because the uninstall
+    // save writes no header and a new-but-headerless capture would
+    // otherwise be indistinguishable from a legacy file in the
+    // zero-manual case
+    cf->WriteLine(INTEGER_FORMAT, V6FORMAT, VT_I4, 1);
+
     // Static routes are not part of Win32_NetworkAdapterConfiguration,
     // so collect them separately, keyed by the interface index, to be
     // able to attach them to the owning adapter below. A failed
@@ -168,23 +188,49 @@ bool ConfigWrite::Run()
     // address list only of a statically configured IPv4 adapter
     // (bStaticIP below), so an adapter that leases its IPv4 address
     // by DHCP would lose a manually configured IPv6 address -
-    // static-ness is a per-family property.  A failed collection
-    // fails the capture outright, unlike the route collection above
-    // which keeps its partial set: an address is configuration the
-    // machine cannot reconstruct, and an address list silently
-    // shortened by a failed read would restore a subset of the
-    // manual addresses while the file still claims a complete
-    // capture - the same discipline as the IPAddress array reads of
-    // the static block.  Save retries the whole capture; on persistent
-    // failure Save discards the staged file, so no tagged candidate is
-    // ever published - the best-effort pre-upgrade backup is then
-    // skipped and the fallback chain applies, while the must-succeed
-    // uninstall save reports the failure to MSI
+    // static-ness is a per-family property.  A failed collection is
+    // retried in place like the route collection, but a persistent
+    // failure does not fail the capture and does not keep a partial
+    // set either: an address list silently shortened by a failed
+    // read would restore a subset of the manual addresses while the
+    // file still claims a complete capture, so the partial map of
+    // the failed attempts is discarded and the state of EVERY
+    // adapter is recorded as unknown in the file (IPV6UNKNOWN) -
+    // the restore then treats unknown as unknown, never as none,
+    // and recovers what it can through the legacy live-presence
+    // heuristic.  Failing the whole upgrade over one unreadable
+    // query, as this path once did, was overreach: the IPv4
+    // settings and the routes are still saved, and the loss stays
+    // visible at both ends - logged here and reported by the
+    // restore
     std::map<int, std::vector<Ipv6AddressConfig> > manual_v6;
+    bool v6_collection_unknown = false;
 
-    if (!CollectManualIPv6Addresses(manual_v6))
+    for (int attempt = 1; attempt <= V6_COLLECT_ATTEMPTS; attempt++)
     {
-        return false;
+        std::map<int, std::vector<Ipv6AddressConfig> > collected;
+
+        if (CollectManualIPv6Addresses(collected))
+        {
+            manual_v6.swap(collected);
+            break;
+        }
+
+        LogReport(S_OK, L"Failed to collect the manual IPv6 addresses "
+                 L"(attempt %d of %d)", attempt, V6_COLLECT_ATTEMPTS);
+
+        if (attempt == V6_COLLECT_ATTEMPTS)
+        {
+            v6_collection_unknown = true;
+            LogReport(S_OK, L"Saving the network settings without the manual "
+                     L"IPv6 addresses: their collection failed after %d "
+                     L"attempts, and the IPv6 state of every adapter is "
+                     L"recorded as unknown", V6_COLLECT_ATTEMPTS);
+        }
+        else
+        {
+            Sleep(V6_COLLECT_RETRY_DELAY_MS);
+        }
     }
 
     if (nac->GetInstances())
@@ -241,15 +287,20 @@ bool ConfigWrite::Run()
                 bool ifindex_ok = !nac->IsReadFailed();
                 if (!ifindex_ok)
                 {
-                    // The interface index is unknown, so the routes and
-                    // the manual IPv6 addresses of this adapter cannot
-                    // be looked up below: its IP configuration is more
-                    // important, and the collection retry above covers
-                    // route-level failures only. Log the loss instead
-                    // of dropping it silently.
+                    // The interface index is unknown, so the routes of
+                    // this adapter cannot be looked up below: its IP
+                    // configuration is more important, and the
+                    // collection retry above covers route-level
+                    // failures only.  Its manual IPv6 addresses cannot
+                    // be attached either, but they are not silently
+                    // dropped: the block below carries the explicit
+                    // IPV6UNKNOWN record, so the restore sees an
+                    // unknown state instead of a list that reads as
+                    // none
                     LogReport(S_OK, L"Failed to read the interface index "
-                             L"of mac=%ws, cannot attach its routes or "
-                             L"manual IPv6 addresses",
+                             L"of mac=%ws, cannot attach its routes; its "
+                             L"manual IPv6 addresses are recorded as "
+                             L"unknown",
                              nac->GetStringProperty(MACADDR).c_str());
                 }
                 // Never look the routes or the manual IPv6 addresses up
@@ -262,6 +313,14 @@ bool ConfigWrite::Run()
                 std::map<int, std::vector<Ipv6AddressConfig> >::const_iterator v6it =
                     ifindex_ok ? manual_v6.find(ifindex) : manual_v6.end();
                 bool hasManualV6 = (v6it != manual_v6.end() && !v6it->second.empty());
+                // The adapter's manual IPv6 state is unknown when the
+                // collection failed for the whole file (its partial map
+                // was discarded above) or when this adapter's interface
+                // index cannot be read (its addresses cannot be
+                // attached): the state must never read as "none", so it
+                // is carried by the explicit IPV6UNKNOWN record below
+                // instead of an absent record set
+                const bool adapter_v6_unknown = v6_collection_unknown || !ifindex_ok;
                 // IPEnabled is only set for IPv4-bound adapters, but
                 // IPv6-only adapters can still own static routes.
                 // Both reads always run: the old expression
@@ -293,23 +352,17 @@ bool ConfigWrite::Run()
                     bStaticIP = true;
                 }
 
-                if (!bStaticIP && !hasRoutes && !hasManualV6)
+                if (!bStaticIP && !hasRoutes && !hasManualV6 && !adapter_v6_unknown)
                 {
                     // DHCP-enabled and IPv6-only adapters don't need
                     // their IPv4 settings saved, but they still can
                     // own static routes and manually configured IPv6
-                    // addresses.  With an unreadable interface index
-                    // neither can be attached, so the adapter is
-                    // dropped as a whole - say so, the index-read
-                    // failure above does not mention it.
-                    if (!ifindex_ok)
-                    {
-                        LogReport(S_OK, L"Skipping mac=%ws without static IP "
-                                 L"settings: its interface index is "
-                                 L"unreadable, so any routes or manual IPv6 "
-                                 L"addresses it owns are not saved either",
-                                 nac->GetStringProperty(MACADDR).c_str());
-                    }
+                    // addresses.  An adapter with none of those and a
+                    // known-empty manual IPv6 state has nothing to
+                    // save; an adapter whose IPv6 state is unknown is
+                    // saved - its IPV6UNKNOWN record is information,
+                    // and dropping the adapter would turn the unknown
+                    // state back into a silent none
                     continue;
                 }
 
@@ -348,6 +401,18 @@ bool ConfigWrite::Run()
                 }
 
                 cf->WriteLine(STRING_FORMAT, MACADDR, VT_BSTR, mac_addr.c_str());
+
+                // The adapter's manual IPv6 state, written right
+                // after the MAC address and before the legacy block
+                // so the reader knows it when the block's arrays
+                // arrive: the explicit IPV6UNKNOWN record whenever
+                // the state could not be determined, and the
+                // IPV6ADDR records (possibly none - deliberately no
+                // manual address) further below whenever it could
+                if (adapter_v6_unknown)
+                {
+                    cf->WriteLine(INTEGER_FORMAT, IPV6UNKNOWN, VT_I4, 1);
+                }
 
                 if (bStaticIP)
                 {
@@ -439,14 +504,17 @@ bool ConfigWrite::Run()
                 // for it), while on a statically configured adapter
                 // the same address also rides the IPAddress array of
                 // the block above.  The restore splits the two
-                // sources by the upgrade id header: a tagged file
+                // sources by the format marker: a marker file
                 // ignores the array's IPv6 entries and assigns each
-                // record exactly once, while a headerless file (the
-                // legacy uninstall save of this writer) dedups the
-                // two sources (ProcessIpv6Addr), because
+                // record exactly once, while a markerless file
+                // (written by an earlier version) dedups the two
+                // sources (ProcessIpv6Addr), because
                 // MSFT_NetIPAddress::Create is not idempotent and
-                // the restore must assign each address exactly once
-                if (v6it != manual_v6.end())
+                // the restore must assign each address exactly once.
+                // An adapter whose state is unknown carries the
+                // IPV6UNKNOWN record written above instead - never
+                // a record set that would read as "none"
+                if (!adapter_v6_unknown && v6it != manual_v6.end())
                 {
                     for (size_t i = 0; i < v6it->second.size(); i++)
                     {
@@ -771,8 +839,10 @@ bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& 
 // nothing manually configured is missed.  A failed read or a failed
 // enumeration fails the collection - never an empty list as data (an
 // address list silently shortened by a failed read would restore a
-// subset while the file claims completeness); the caller then fails
-// the capture and Save retries it as a whole
+// subset while the file claims completeness); the caller retries the
+// collection in place and, on persistent failure, discards the
+// partial map and records every adapter's state as unknown in the
+// file instead of failing the capture
 bool ConfigWrite::CollectManualIPv6Addresses(std::map<int, std::vector<Ipv6AddressConfig> >& addresses)
 {
     ManagementClass netaddr(NETIPADDR_CLASS, NETROUTE_NAMESPACE);
@@ -974,6 +1044,26 @@ bool ConfigRead::ProcessInteger(std::vector<std::wstring>& vector)
     else if (method == INDX)
     {
         cur.index = _wtoi(vector[2].c_str());
+    }
+    else if (method == IPV6UNKNOWN)
+    {
+        // The writer emits the record with the exact value 1 (see
+        // IPV6UNKNOWN in ConfigClass.h); the exact-token test follows
+        // the completion marker's, since _wtoi accepts numeric
+        // prefixes like "1junk".  A record alongside saved IPv6
+        // addresses, or a second one, is a shape the writer never
+        // emits - the unknown record and the IPV6ADDR records are
+        // mutually exclusive states of the same capture - so it is
+        // rejected as damage: the flag refuses a tagged candidate
+        // wholesale, a legacy file drops the record
+        if ((vector[2] != L"1") || cur.ipv6_unknown || !cur.ipv6_addr.empty())
+        {
+            LogReport(S_OK, L"Skipping a malformed %ws record '%ws'",
+                     IPV6UNKNOWN, vector[2].c_str());
+            m_route_parse_failed = true;
+            return false;
+        }
+        cur.ipv6_unknown = true;
     }
     else
     {
@@ -1187,10 +1277,11 @@ bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
 // parse-failure flag - the entry the array saved stays, and the
 // restore assigns the address once (MSFT_NetIPAddress::Create is not
 // idempotent).  The rides-both case reaches this dedup only in a
-// headerless file (the legacy uninstall save of the current writer):
-// a tagged file's list holds the records alone, because the IPv6
-// entries of its IPAddress array are not a restore source at all
-// (see ProcessArrayOfStrings).  The one shape the writer never emits
+// markerless file (written by an earlier version, the
+// IPV6ADDR-introducing builds included): a marker file's list holds
+// the records alone, because the IPv6 entries of its IPAddress
+// array are not a restore source at all (see
+// ProcessArrayOfStrings).  The one shape the writer never emits
 // that takes the same path is the same address twice among the
 // IPV6ADDR records themselves: the outcome is identical to the
 // intended state either way, so it is folded into the same
@@ -1211,6 +1302,19 @@ bool ConfigRead::ProcessIpv6Addr(std::vector<std::wstring>& vector)
     {
         LogReport(S_OK, L"Skipping a malformed %ws record '%ws'",
                  IPV6ADDR, vector[2].c_str());
+        m_route_parse_failed = true;
+        return false;
+    }
+
+    // An IPV6ADDR record alongside the unknown marker is a shape the
+    // writer never emits - the two are mutually exclusive states of
+    // the same capture (an unknown adapter carries no records) - so
+    // it is rejected as damage like a malformed record
+    if (cur.ipv6_unknown)
+    {
+        LogReport(S_OK, L"Skipping a %ws record alongside a %ws record: "
+                 L"the writer never emits both for one adapter",
+                 IPV6ADDR, IPV6UNKNOWN);
         m_route_parse_failed = true;
         return false;
     }
@@ -1332,19 +1436,22 @@ bool ConfigRead::ProcessArrayOfStrings(std::vector<std::wstring>& vector)
     {
         cur.ipv4_addr = SplitStringAsVector(vector[2], STRING_DELIM, SplitType::Ipv4);
         DropEmptyElements(cur.ipv4_addr);
-        // The upgrade id header decides whether this array is an
-        // IPv6 restore source (see m_has_header): a tagged capture's
+        // The format marker decides whether this array is an IPv6
+        // restore source (see m_v6_origin_format): a marker file's
         // manual IPv6 addresses are the IPV6ADDR records, qualified
         // by origin at capture time, while this array holds the
         // stack-autoconfigured addresses of the adapter just as much
-        // as the manual ones - so for a tagged file its IPv6 entries
+        // as the manual ones - so for a marker file its IPv6 entries
         // are not parsed into the restore list at all, and an empty
         // record set is the deliberate zero-manual case (nothing to
-        // restore).  A headerless legacy file has no records and no
-        // recorded origin; its array list is kept and classified
+        // restore).  The one exception is an adapter whose state the
+        // capture recorded as unknown (IPV6UNKNOWN): its records
+        // were never written, and the unqualified array is the only
+        // list left to restore from - it is kept and classified
         // against the live interface at restore time
-        // (SkipStackOwnedIPv6Addresses) instead
-        if (m_has_header)
+        // (SkipStackOwnedIPv6Addresses), exactly as in a markerless
+        // file, which has no records and no recorded origin either
+        if (m_v6_origin_format && !cur.ipv6_unknown)
         {
             std::vector<std::wstring> ignored =
                 SplitStringAsVector(vector[2], STRING_DELIM, SplitType::Ipv6);
@@ -1360,11 +1467,12 @@ bool ConfigRead::ProcessArrayOfStrings(std::vector<std::wstring>& vector)
                     }
                     joined += ignored[i];
                 }
-                LogReport(S_OK, L"Not restoring the IPv6 address(es) %ws of the "
-                         L"%ws array of mac=%ws: a capture with an upgrade id "
-                         L"header restores its manual IPv6 addresses from the "
-                         L"%ws records alone", joined.c_str(), IPADDR,
-                         cur.mac_addr.c_str(), IPV6ADDR);
+                LogReport(S_OK, L"The IPv6 address(es) %ws of the %ws array of "
+                         L"mac=%ws are not a restore source for this file: a "
+                         L"capture with the %ws marker restores its manual IPv6 "
+                         L"addresses from the %ws records alone",
+                         joined.c_str(), IPADDR, cur.mac_addr.c_str(),
+                         V6FORMAT, IPV6ADDR);
             }
         }
         else
@@ -1377,13 +1485,13 @@ bool ConfigRead::ProcessArrayOfStrings(std::vector<std::wstring>& vector)
     {
         cur.ipv4_subnet = SplitStringAsVector(vector[2], STRING_DELIM, SplitType::Ipv4);
         DropEmptyElements(cur.ipv4_subnet);
-        // The same header split as the IPADDR branch above: a tagged
-        // file's IPv6 prefix list comes from the IPV6ADDR records,
-        // so the IPv6 entries of this array are not parsed into the
-        // index-paired list either - an unpaired prefix tail would
-        // otherwise read as damage at restore time
-        // (RestoreIPv6Addresses)
-        if (!m_has_header)
+        // The same marker split as the IPADDR branch above,
+        // unknown-adapter exception included: a marker file's IPv6
+        // prefix list comes from the IPV6ADDR records, so the IPv6
+        // entries of this array are not parsed into the index-paired
+        // list either - an unpaired prefix tail would otherwise read
+        // as damage at restore time (RestoreIPv6Addresses)
+        if (!m_v6_origin_format || cur.ipv6_unknown)
         {
             cur.ipv6_subnet = SplitStringAsVector(vector[2], STRING_DELIM, SplitType::Ipv6);
             DropEmptyElements(cur.ipv6_subnet);
@@ -1446,6 +1554,7 @@ static bool RecordTypeMatches(const std::wstring& name, int type)
         { IPV6ADDR, VT_BSTR },
         { IPCONMET, VT_I4 },
         { INDX, VT_I4 },
+        { IPV6UNKNOWN, VT_I4 },
         { DHCPEN, VT_BOOL },
         { IPEN, VT_BOOL },
         { IPFLTSECEN, VT_BOOL },
@@ -1947,38 +2056,54 @@ std::wstring ConfigRead::PendingIpv6AddressList(AdapterConfig const& cfg)
     return failed;
 }
 
-// A headerless (legacy) file is the only restore source whose IPv6
-// address list is not origin-qualified: the writer of that era saved
-// the adapter's whole address list - the manual addresses alongside
-// the SLAAC, DHCPv6 and link-local ones the stack autoconfigures -
-// with nothing to tell them apart, and restoring that list verbatim
-// would create the stack's own addresses as manual configuration.
-// The live interface is the remaining oracle: after the driver
-// installation re-enumerated the adapter, the stack re-autoconfigures
-// the addresses it owns, so an address already present on the live
-// interface either belongs to the stack (confirmed through its
-// PrefixOrigin - anything but Manual is stack-managed) or was
-// already restored as manual, and in both cases must not be created;
-// an address absent from the live interface is presumed manual,
-// because the stack never recreates a manual address itself.  Every
+// A restore source without origin-qualified IPv6 records - a
+// markerless (legacy) file, or the unknown state of a marker file's
+// adapter (IPV6UNKNOWN) - is classified against the live interface
+// before anything is created: the writer of such a source saved the
+// adapter's whole address list (or, for the unknown state, whatever
+// unqualified list its legacy block carries), the manual addresses
+// alongside the SLAAC, DHCPv6 and link-local ones the stack
+// autoconfigures, with nothing to tell them apart, and restoring
+// that list verbatim would create the stack's own addresses as
+// manual configuration.  The live interface is the remaining oracle:
+// after the driver installation re-enumerated the adapter, the stack
+// re-autoconfigures the addresses it owns, so an address already
+// present on the live interface either belongs to the stack
+// (confirmed through its PrefixOrigin - anything but Manual is
+// stack-managed) or was already restored as manual, and in both
+// cases is left unchanged, its current origin logged; an address
+// absent from the live interface is created with its SAVED prefix
+// as a heuristic, not a confirmed manual address - the stack never
+// recreates a manual address itself, but a delayed router
+// advertisement, a changed DHCPv6 lease or a rotated privacy address
+// can equally make an automatic address appear absent.  Every
 // address the check settles is marked applied - the flag's "do not
 // attempt and do not report as failed" contract - with a log line
-// naming the reason.
+// naming the reason, and a kept address whose saved prefix disagrees
+// with the live one gets a mismatch report: the live configuration
+// is left unchanged either way, and the report is what an
+// administrator needs to reconcile the two.
 //
 // The residual race, documented rather than closed: a router
 // advertisement that has not arrived by the end of the settle window
 // means its future address is still absent from the live interface
 // and is created as manual configuration.  The window cannot be
 // sized to close this - RA intervals are minutes, not seconds - and
-// the file itself never recorded the origin that would settle it.
-// The harm is bounded: the address keeps working, it only stops
-// rotating with the RA lifetimes, and it affects legacy files alone
-// - a tagged capture's addresses are origin-qualified by their
-// IPV6ADDR records and never reach this check.  The mirror image of
-// the race is narrower and louder: an RA that lands between this
-// check and the creation makes Create fail on the address the stack
-// just autoconfigured, which is reported as a restoration failure
-// after the retries
+// the source never recorded the origin that would settle it.  The
+// harm is bounded: the address keeps working, it only stops rotating
+// with the RA lifetimes, and it affects unqualified sources alone -
+// a marker file's known-state addresses are origin-qualified by
+// their IPV6ADDR records and never reach this check.  The mirror
+// image of the race is narrower and louder: an RA that lands between
+// this check and the creation makes Create fail on the address the
+// stack just autoconfigured, which is reported as a restoration
+// failure after the retries.  The settle window also extends the
+// time the interface index - read from the matched adapter before
+// the restore began - is held before its first use: an interface
+// re-enumerated inside the window makes the creations fail loudly
+// on a stale index (reported, retried, never silent), the same
+// accepted exposure the creation retries already had, widened by
+// the settle
 bool ConfigRead::SkipStackOwnedIPv6Addresses(AdapterConfig& cfg, int ifIndex)
 {
     LogReport(S_OK, L"Waiting %lu ms for the IPv6 autoconfiguration of "
@@ -1997,13 +2122,15 @@ bool ConfigRead::SkipStackOwnedIPv6Addresses(AdapterConfig& cfg, int ifIndex)
         }
         else
         {
-            // The live addresses of the interface with the origin WMI
-            // reports for each: the origin value decides the skip
-            // reason and names it in the log.  A failed property read
-            // fails the whole view - an unreadable address could be
-            // the live twin of a saved one, and an unreadable origin
-            // cannot confirm anything - never an empty list as data
-            std::vector<std::pair<std::wstring, int> > live;
+            // The live addresses of the interface, each with the
+            // origin and the prefix length WMI reports for it: the
+            // origin value decides the skip reason and names it in
+            // the log, the prefix length feeds the mismatch report
+            // of a kept address.  A failed property read fails the
+            // whole view - an unreadable address could be the live
+            // twin of a saved one, and an unreadable origin cannot
+            // confirm anything - never an empty list as data
+            std::vector<std::pair<std::wstring, std::pair<int, int> > > live;
             bool read_failed = false;
 
             while (netaddr.MoveNext())
@@ -2011,8 +2138,22 @@ bool ConfigRead::SkipStackOwnedIPv6Addresses(AdapterConfig& cfg, int ifIndex)
                 int live_ifindex = netaddr.GetIntProperty(IFINDEX);
                 if (netaddr.IsReadFailed())
                 {
-                    LogReport(S_OK, L"Failed to read the interface index of a "
-                             L"live address");
+                    // Name the instance as precisely as the reads
+                    // allow, the capture path's pattern: the address
+                    // first, the view's interface index otherwise
+                    std::wstring failed_addr = netaddr.GetStringProperty(IPADDR);
+                    if (!netaddr.IsReadFailed())
+                    {
+                        LogReport(S_OK, L"Failed to read the interface index "
+                                 L"of the live address %ws",
+                                 failed_addr.c_str());
+                    }
+                    else
+                    {
+                        LogReport(S_OK, L"Failed to read the interface index "
+                                 L"of a live address whose %ws is also "
+                                 L"unreadable", IPADDR);
+                    }
                     read_failed = true;
                     continue;
                 }
@@ -2040,7 +2181,21 @@ bool ConfigRead::SkipStackOwnedIPv6Addresses(AdapterConfig& cfg, int ifIndex)
                     continue;
                 }
 
-                live.push_back(std::make_pair(live_addr, origin));
+                // PrefixLength is a CIM uint8 property and arrives as
+                // VT_UI1, the one integer width GetIntProperty rejects
+                // (see GetUint8Property)
+                int live_prefix = netaddr.GetUint8Property(PREFIXLEN);
+                if (netaddr.IsReadFailed())
+                {
+                    LogReport(S_OK, L"Failed to read the %ws of the live "
+                             L"address %ws on interface %d", PREFIXLEN,
+                             live_addr.c_str(), ifIndex);
+                    read_failed = true;
+                    continue;
+                }
+
+                live.push_back(std::make_pair(live_addr,
+                    std::make_pair(origin, live_prefix)));
             }
 
             if (netaddr.IsEnumFailed() || read_failed)
@@ -2065,12 +2220,14 @@ bool ConfigRead::SkipStackOwnedIPv6Addresses(AdapterConfig& cfg, int ifIndex)
 
                     bool present = false;
                     int origin = 0;
+                    int live_prefix = 0;
                     for (size_t j = 0; j < live.size(); j++)
                     {
                         if (Ipv6AddressEqual(cfg.ipv6_addr[i], live[j].first))
                         {
                             present = true;
-                            origin = live[j].second;
+                            origin = live[j].second.first;
+                            live_prefix = live[j].second.second;
                             break;
                         }
                     }
@@ -2097,6 +2254,35 @@ bool ConfigRead::SkipStackOwnedIPv6Addresses(AdapterConfig& cfg, int ifIndex)
                                  L"prefix origin %d, so the stack owns it",
                                  cfg.ipv6_addr[i].c_str(), cfg.mac_addr.c_str(),
                                  ifIndex, origin);
+                    }
+
+                    // The prefix comparison of the kept address: the
+                    // live configuration is left unchanged either way,
+                    // and the report is the deliverable
+                    unsigned int saved_prefix = 0;
+                    if ((i < cfg.ipv6_subnet.size()) &&
+                        ParsePrefixLength(cfg.ipv6_subnet[i], saved_prefix))
+                    {
+                        if (saved_prefix != (unsigned int)live_prefix)
+                        {
+                            LogReport(S_OK, L"Prefix mismatch for the kept IPv6 "
+                                     L"address %ws of mac=%ws: saved as /%d, "
+                                     L"live on interface %d as /%d - the live "
+                                     L"configuration is left unchanged",
+                                     cfg.ipv6_addr[i].c_str(),
+                                     cfg.mac_addr.c_str(),
+                                     (int)saved_prefix, ifIndex, live_prefix);
+                        }
+                    }
+                    else
+                    {
+                        LogReport(S_OK, L"Cannot compare the prefix of the kept "
+                                 L"IPv6 address %ws of mac=%ws: its saved "
+                                 L"prefix '%ws' is not a valid prefix length",
+                                 cfg.ipv6_addr[i].c_str(),
+                                 cfg.mac_addr.c_str(),
+                                 (i < cfg.ipv6_subnet.size()) ?
+                                     cfg.ipv6_subnet[i].c_str() : L"(none)");
                     }
                 }
                 return true;
@@ -2129,12 +2315,13 @@ bool ConfigRead::SkipStackOwnedIPv6Addresses(AdapterConfig& cfg, int ifIndex)
 // still-pending adapter, and an applied address is never
 // re-created.
 //
-// The restore list itself is split by the upgrade id header: a
-// tagged file's list is the origin-qualified IPV6ADDR records alone
-// (see ProcessArrayOfStrings), while a headerless legacy file's
-// array-derived list is classified against the live interface first
-// (SkipStackOwnedIPv6Addresses), so that only the addresses the
-// stack does not already own are created
+// The restore list itself is split by the format marker: a marker
+// file's known-state list is the origin-qualified IPV6ADDR records
+// alone (see ProcessArrayOfStrings), while an unqualified list - a
+// markerless file's array-derived one, or the legacy block of a
+// marker file's unknown-state adapter - is classified against the
+// live interface first (SkipStackOwnedIPv6Addresses), so that only
+// the addresses the stack does not already own are created
 bool ConfigRead::RestoreIPv6Addresses(AdapterConfig& cfg, int ifIndex)
 {
     // The autoconfigured link-local entries are skipped per
@@ -2148,7 +2335,7 @@ bool ConfigRead::RestoreIPv6Addresses(AdapterConfig& cfg, int ifIndex)
     // is consumed.  The IPV6ADDR records cannot carry one unless a
     // link-local was manually assigned (their capture filters by
     // origin), but they share these lists with the legacy array of
-    // a headerless file, so the skip guards both sources there
+    // an unqualified source, so the skip guards both sources there
     std::wstring skipped;
     for (size_t i = 0; i < cfg.ipv6_addr.size(); i++)
     {
@@ -2190,8 +2377,32 @@ bool ConfigRead::RestoreIPv6Addresses(AdapterConfig& cfg, int ifIndex)
                  unpaired.c_str(), cfg.mac_addr.c_str());
     }
 
+    // An unqualified source takes the live-presence heuristic: a
+    // markerless file, or the unknown state of a marker file's
+    // adapter.  The addresses created from such a source are
+    // heuristic results, not confirmed manual ones, and the creation
+    // log below says so
+    const bool heuristic = !m_v6_origin_format || cfg.ipv6_unknown;
+
     if (!HasStaticIpv6Address(cfg))
     {
+        // Nothing to classify and nothing to create.  For an
+        // unknown-state adapter of a marker file that is NOT the
+        // "deliberately none" of a known state: the capture could
+        // not read the addresses and no unqualified list can stand
+        // in (the adapter has no legacy block, or its array holds
+        // nothing classifiable), so the outcome is unknown and must
+        // be reported, not passed off as an empty restoration
+        if (cfg.ipv6_unknown && m_v6_origin_format)
+        {
+            m_ip_config_failed = true;
+            LogReport(S_OK, L"The manual IPv6 addresses of mac=%ws are "
+                     L"unknown: the capture could not read them, and the "
+                     L"saved configuration carries no non-link-local "
+                     L"address to classify, so none were restored",
+                     cfg.mac_addr.c_str());
+            return false;
+        }
         return true;
     }
 
@@ -2200,24 +2411,37 @@ bool ConfigRead::RestoreIPv6Addresses(AdapterConfig& cfg, int ifIndex)
         cfg.ipv6_addr_applied.assign(cfg.ipv6_addr.size(), false);
     }
 
-    // A headerless file's list is not origin-qualified: classify it
-    // against the live interface before anything is created, so the
-    // addresses the stack re-autoconfigured on its own are skipped
-    // and only the absent (presumed manual) ones reach the creation
-    // loop below
-    if (!m_has_header && !SkipStackOwnedIPv6Addresses(cfg, ifIndex))
+    if (cfg.ipv6_unknown && m_v6_origin_format)
+    {
+        LogReport(S_OK, L"The manual IPv6 addresses of mac=%ws were not "
+                 L"captured (recorded as unknown): classifying the "
+                 L"unqualified IPv6 list of its saved legacy block against "
+                 L"the live interface instead, as a heuristic",
+                 cfg.mac_addr.c_str());
+    }
+
+    // An unqualified list is classified against the live interface
+    // before anything is created, so the addresses the stack
+    // re-autoconfigured on its own are left unchanged and only the
+    // absent ones reach the creation loop below
+    if (heuristic && !SkipStackOwnedIPv6Addresses(cfg, ifIndex))
     {
         // The live view stayed unreadable after the check's own
-        // retries: creating the saved addresses blindly would
-        // restore the stack's own addresses as manual configuration
-        // - the very defect the classification exists to prevent -
-        // so nothing is created and the failure is reported like a
+        // retries: the IPv6 result for this adapter is UNKNOWN -
+        // creating the saved addresses blindly would restore the
+        // stack's own addresses as manual configuration, the very
+        // defect the classification exists to prevent, and an
+        // unreadable view must never be treated as an empty one.
+        // Nothing is created; IPv4 and routes continue
+        // independently; the unknown result is reported like a
         // failed creation, through the same sticky flag
         m_ip_config_failed = true;
-        LogReport(S_OK, L"Cannot tell which of the IPv6 address(es) of "
-                 L"mac=%ws the live stack already owns after %d attempts, "
-                 L"none were created: %ws",
-                 cfg.mac_addr.c_str(), V6_LIVE_CHECK_ATTEMPTS,
+        LogReport(S_OK, L"The IPv6 restoration of mac=%ws is unknown: the "
+                 L"live address view of interface %d could not be read "
+                 L"after %d attempts, so none of the saved addresses were "
+                 L"created - an unreadable view is never treated as an "
+                 L"empty one: %ws",
+                 cfg.mac_addr.c_str(), ifIndex, V6_LIVE_CHECK_ATTEMPTS,
                  PendingIpv6AddressList(cfg).c_str());
         return false;
     }
@@ -2290,9 +2514,30 @@ bool ConfigRead::RestoreIPv6Addresses(AdapterConfig& cfg, int ifIndex)
                     if (ret == 0)
                     {
                         cfg.ipv6_addr_applied[i] = true;
-                        LogReport(S_OK, L"Restored the IPv6 address %ws/%d "
-                                 L"on interface %d",
-                                 cfg.ipv6_addr[i].c_str(), (int)prefix, ifIndex);
+                        if (heuristic)
+                        {
+                            // The heuristic must not read as a confirmed
+                            // manual restoration: the address was absent
+                            // from the live interface, which presumes -
+                            // but cannot prove - a manual address
+                            LogReport(S_OK, L"Created the IPv6 address %ws/%d "
+                                     L"on interface %d heuristically: it was "
+                                     L"absent from the live interface, which "
+                                     L"presumes but cannot confirm a manual "
+                                     L"address - a delayed router "
+                                     L"advertisement, a changed DHCPv6 lease "
+                                     L"or a rotated privacy address can also "
+                                     L"make an automatic address appear "
+                                     L"absent",
+                                     cfg.ipv6_addr[i].c_str(), (int)prefix,
+                                     ifIndex);
+                        }
+                        else
+                        {
+                            LogReport(S_OK, L"Restored the IPv6 address %ws/%d "
+                                     L"on interface %d",
+                                     cfg.ipv6_addr[i].c_str(), (int)prefix, ifIndex);
+                        }
                     }
                     else
                     {
@@ -2499,6 +2744,7 @@ bool ConfigRead::Run()
 {
     std::wstring line;
     bool first = true;
+    bool has_header = false;
     bool complete = false;
     bool any_line = false;
     // The writer closes every adapter block with its ServiceName
@@ -2557,12 +2803,7 @@ bool ConfigRead::Run()
                              params[2].c_str());
                     return false;
                 }
-                // The accepted header is also the new-vs-legacy
-                // discriminator of the IPv6 address restoration
-                // (see m_has_header): every capture the writer takes
-                // for an upgrade run writes it, and no file written
-                // by an earlier version ever has one
-                m_has_header = true;
+                has_header = true;
                 continue;
             }
         }
@@ -2606,6 +2847,52 @@ bool ConfigRead::Run()
             continue;
         }
 
+        if (!params.empty() && (params[0] == V6FORMAT))
+        {
+            // The format marker is a structural record like the
+            // provenance header, not a block record: the writer
+            // emits it exactly once, in the prologue (after the
+            // optional UpgradeId header, before any adapter
+            // content), as "V6Format<TAB>3<TAB>1".  Any deviation -
+            // a malformed shape, a duplicate, a marker after adapter
+            // content has started - is damage or a format this
+            // reader does not know, and the candidate is skipped
+            // rather than interpreted: guessing legacy semantics for
+            // a file that declares a newer format would be exactly
+            // the silent substitution the record machinery forbids.
+            // The marker does not change the parse-strictness rules:
+            // those stay keyed on the provenance header (a tagged
+            // candidate is rejected on any parse failure, a
+            // headerless file drops the bad record), whose
+            // lenient-headerless policy is pre-existing and out of
+            // this record's scope
+            if (m_v6_origin_format)
+            {
+                LogReport(S_OK, L"The configuration file has a second %ws "
+                         L"record, skipping to the next candidate file",
+                         V6FORMAT);
+                return false;
+            }
+            if (!adapters.empty() || block_open)
+            {
+                LogReport(S_OK, L"The configuration file has a %ws record "
+                         L"after its adapter content, skipping to the next "
+                         L"candidate file", V6FORMAT);
+                return false;
+            }
+            if ((params.size() != 3) ||
+                !IsExactTypeToken(params[1], VT_I4) ||
+                (params[2] != L"1"))
+            {
+                LogReport(S_OK, L"The configuration file has a malformed or "
+                         L"unknown %ws record, skipping to the next "
+                         L"candidate file", V6FORMAT);
+                return false;
+            }
+            m_v6_origin_format = true;
+            continue;
+        }
+
         block_open = true;
         if (ProcessParametesAsVector(params) == true && params[0] == SRVSNAME)
         {
@@ -2622,14 +2909,22 @@ bool ConfigRead::Run()
         return false;
     }
 
-    if (m_has_header && !complete)
+    if ((has_header || m_v6_origin_format) && !complete)
     {
+        // A file that carries the format marker was written by a
+        // writer that always closes a published capture with the
+        // completion marker (the staging in Save discards anything
+        // else), so a marker file without it is provably truncated -
+        // headerless or not.  A headerless file WITHOUT the marker
+        // keeps the lenient reading: the oldest legacy writers never
+        // wrote the marker at all, and the absence proves nothing
+        // there
         LogReport(S_OK, L"The configuration capture did not complete, "
                  L"skipping to the next candidate file");
         return false;
     }
 
-    if (m_has_header && m_route_parse_failed)
+    if (has_header && m_route_parse_failed)
     {
         // The writer never emits a record the parsing rejects, so a
         // rejected record in a tagged file means damage: reject the
