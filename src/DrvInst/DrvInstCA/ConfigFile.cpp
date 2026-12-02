@@ -28,6 +28,7 @@
  */
 #include "stdafx.h"
 #include "configfile.h"
+#include <shlobj.h>
 
 ConfigFile::ConfigFile(std::wstring const& name)
 {
@@ -44,11 +45,40 @@ ConfigFile::~ConfigFile()
 bool ConfigFile::Open(bool read)
 {
     readMode = read;
+    if (!readMode)
+    {
+        // The configuration is written into the product's
+        // installation directory, which does not exist yet when the
+        // pre-upgrade backup runs: BackupConfig is an immediate
+        // action sequenced before RemoveExistingProducts, hours
+        // before CreateFolders builds the directory tree, and a
+        // custom INSTALLERDIR (e.g. D:\WGT) has never existed at
+        // all.  Create the parent chain explicitly - an upgrade
+        // with a custom target directory would otherwise skip the
+        // backup with ENOENT and lose the settings silently.
+        const size_t last_sep = fileName.find_last_of(L"\\/");
+        if (last_sep != std::wstring::npos && last_sep > 0)
+        {
+            std::wstring dir = fileName.substr(0, last_sep);
+            int res = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+            if ((res != ERROR_SUCCESS) && (res != ERROR_ALREADY_EXISTS))
+            {
+                // Log and let the open below report the failure: the
+                // directory may exist with a benign error code, and
+                // the open is the authoritative check
+                LogReport(S_OK, L"SHCreateDirectoryExW failed with error %d "
+                         L"creating %ws", res, dir.c_str());
+            }
+        }
+    }
     // _wfopen_s returns 0 on success and a nonzero errno on failure
     errno_t err = _wfopen_s(&fileHandle, fileName.c_str(), readMode ? L"r" : L"w");
     if (err != 0)
     {
-        LogReport(S_OK, L"_wfopen_s failed with errno %d", err);
+        // CRT call: the reason is the errno, not GetLastError, and
+        // the log must name the file it could not open
+        LogReport(S_OK, L"_wfopen_s failed with errno %d opening %ws",
+                 err, fileName.c_str());
         return false;
     }
     return true;
@@ -60,8 +90,10 @@ bool ConfigFile::Close()
     {
         if(fclose(fileHandle) < 0)
         {
-            DWORD Err = GetLastError();
-            LogReport(S_OK, L"fclose failed err = %d :  %s", Err, GetErrorString(Err));
+            // CRT call: the reason is the errno, not GetLastError, and
+            // the log must name the file it could not close
+            LogReport(S_OK, L"fclose failed with errno %d closing %ws",
+                     errno, fileName.c_str());
             return false;
         }
         fileHandle = nullptr;
@@ -104,13 +136,35 @@ bool ConfigFile::WriteLine(wchar_t const* const fmt, ...)
         wchar_t wcstr[1024];
         va_list list;
         va_start(list, fmt);
-        vswprintf(wcstr, 1024, fmt, list);
+        int formatted = vswprintf(wcstr, 1024, fmt, list);
         va_end(list);
 
-        if (_ftprintf(fileHandle, wcstr) < 0)
+        // A record longer than the buffer must fail under both
+        // return conventions: C99 vswprintf returns a negative
+        // value on truncation, while the C11/snprintf-aligned CRT
+        // (what the UCRT implements) returns the number of
+        // characters that would have been needed - a positive
+        // value.  A successful write can never return the buffer
+        // size or more, so this admits no false positives, and a
+        // truncated record can never pass for a written one.
+        if ((formatted < 0) ||
+            (formatted >= (int)(sizeof(wcstr) / sizeof(wcstr[0]))))
         {
-            DWORD Err = GetLastError();
-            LogReport(S_OK, L"_ftprintf failed err = %d :  %s", Err, GetErrorString(Err));
+            // The record did not fit or could not be formatted, so
+            // it must not be written: treat it as failed here, like
+            // a failed write below
+            LogReport(S_OK, L"vswprintf failed with errno %d writing to %ws",
+                     errno, fileName.c_str());
+            m_write_failed = true;
+            res = false;
+        }
+        else if (_ftprintf(fileHandle, wcstr) < 0)
+        {
+            // CRT call: the reason is the errno, not GetLastError, and
+            // the log must name the file and the record it was writing
+            LogReport(S_OK, L"_ftprintf failed with errno %d writing "
+                     L"'%ws' to %ws", errno, wcstr, fileName.c_str());
+            m_write_failed = true;
             res = false;
         }
     }

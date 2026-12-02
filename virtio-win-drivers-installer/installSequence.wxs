@@ -13,6 +13,22 @@
             <Custom Action='CA_RestoreVIOConfigProperty' Before='CA_RestoreVIOConfig' />
             <Custom Action='CA_SaveVIOConfig' After='InstallInitialize' Condition='Installed AND REMOVE="ALL"' />
             <Custom Action='CA_SaveVIOConfigProperty' Before='CA_SaveVIOConfig' />
+            <!-- Capture the network configuration, routes included,
+                 while the old product's devices are still present,
+                 before RemoveExistingProducts runs the old uninstall.
+                 The backup MUST be an immediate action: a deferred one
+                 would be recorded into the execution script ahead of
+                 RemoveExistingProducts, which MSI rejects with error
+                 2613 ("RemoveExistingProducts action sequenced
+                 incorrectly") whenever an old product is actually
+                 present — the action may only be preceded by actions
+                 that do not generate execution script. An immediate
+                 action runs during script generation, before the old
+                 product is removed, and reads its parameters from the
+                 properties directly (CustomActionData is only
+                 delivered to deferred executions) -->
+            <Custom Action='CA_SetVioUpgradeId' Before='CA_VIOBackupRoutes' Condition='WIX_UPGRADE_DETECTED' />
+            <Custom Action='CA_VIOBackupRoutes' Before='RemoveExistingProducts' Condition='WIX_UPGRADE_DETECTED' />
             <Custom Action='CA_RollbackRestoreVIOConfig' After="RemoveFiles" Condition="NOT Installed" />
             <Custom Action='CA_RollbackRestoreVIOConfigProperty' Before='CA_RollbackRestoreVIOConfig' />
             <Custom Action='CA_ScheduleReboot' After='InstallFinalize' Condition='REMOVE&lt;&gt;"ALL" AND REINSTALL&lt;&gt;"" AND REINSTALLMODE&lt;&gt;""' />

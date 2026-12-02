@@ -6,3 +6,5 @@ EXPORTS
     UninstallPackages
     SaveSettings
     RestoreSettings
+    GenerateUpgradeId
+    BackupConfig

@@ -31,7 +31,17 @@
 
 // A single-object Next() must not be able to block the custom action
 // forever: 60 seconds is far above a healthy enumeration step, and
-// only a hung WMI server ever hits it
+// only a hung WMI server ever hits it.
+//
+// Scope of this bound: it covers the enumerations only.  The
+// synchronous IWbemServices::ExecMethod calls (the IP configuration
+// and route creation methods) have no timeout parameter of their
+// own, so a hung WMI server can still block them; moving them to
+// semi-sync execution (IWbemCallResult with a timeout) is a larger
+// redesign than this change set.  Next() is the call that runs once
+// per enumerated object, which is where an unbounded wait multiplies
+// worst case the most; the accepted ExecMethod residual is recorded
+// here so that the invariant's scope stays explicit.
 static const DWORD ENUM_NEXT_TIMEOUT_MS = 60000;
 
 bool ManagementClass::m_bSecurity = false;
@@ -60,6 +70,7 @@ bool ManagementClass::Connect()
     m_pEnumerator.Release();
     m_pSvc.Release();
     m_pLoc.Release();
+    m_pCtx.Release();
     m_bEnumFailed = false;
 
     if (m_bSecurity == false)
@@ -134,13 +145,40 @@ bool ManagementClass::Connect()
     return true;
 }
 
-bool ManagementClass::GetInstances()
+bool ManagementClass::GetInstances(const PCWSTR policyStore)
 {
     HRESULT hr;
 
     if (!Connect())
     {
         return false;
+    }
+
+    // The WMI operation context is the only way to scope the NetTCPIP
+    // store views: the provider ignores a 'WHERE Store =' filter (every
+    // instance of the default, active view reports the active store),
+    // but honors a PolicyStore value in the context.  The registry is
+    // not an alternative cross-check - the classic PersistentRoutes
+    // keys stay empty on current Windows, the persistent routes live
+    // in the provider's own store.
+    if (policyStore != nullptr)
+    {
+        hr = CoCreateInstance(CLSID_WbemContext, NULL, CLSCTX_INPROC_SERVER,
+            IID_IWbemContext, (LPVOID*)&m_pCtx);
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"Cannot create the WMI operation context");
+            return false;
+        }
+
+        CComVariant varStore(policyStore);
+        hr = m_pCtx->SetValue(L"PolicyStore", 0, &varStore);
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"Cannot set the PolicyStore context value");
+            m_pCtx.Release();
+            return false;
+        }
     }
 
     std::wstring m_wmiAdr;
@@ -150,7 +188,7 @@ bool ManagementClass::GetInstances()
         bstr_t("WQL"),
         bstr_t(m_wmiAdr.c_str()),
         WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-        NULL,
+        m_pCtx,
         &m_pEnumerator);
 
     if (m_pEnumerator == NULL)
@@ -221,7 +259,11 @@ std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)
         if (FAILED(hr))
         {
             m_bReadFailed = true;
-            LogReport(hr, L"GetStringProperty failed");
+            // Name the property and the real error source, so that a
+            // failed read can be told apart from a legitimately empty
+            // string when triaging a lost setting
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
         }
         else if (var_val.vt == VT_BSTR)
         {
@@ -230,6 +272,10 @@ std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)
         else
         {
             m_bReadFailed = true;
+            // Same treatment as the HRESULT branch above: without
+            // this line the wrong-type failure is completely silent
+            LogReport(S_OK, L"%ws %ws is not a VT_BSTR value (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
         }
     }
     else
@@ -243,14 +289,21 @@ std::wstring ManagementClass::GetStringProperty(std::wstring const& propName)
 std::wstring ManagementClass::GetSafeArrayProperty(std::wstring const& propName)
 {
     std::wstring data;
-
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
     if (m_pclsObj != NULL)
     {
         CComVariant var_val;
         HRESULT hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
         if (FAILED(hr))
         {
-            LogReport(hr, L"GetSafeArrayProperty failed");
+            m_bReadFailed = true;
+            // Name the property: the callers serialize several array
+            // properties, and the returned empty string must be
+            // attributable when a setting goes missing
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
         }
         else if (var_val.vt == (VT_ARRAY | VT_BSTR))
         {
@@ -259,24 +312,51 @@ std::wstring ManagementClass::GetSafeArrayProperty(std::wstring const& propName)
             if (SUCCEEDED(hr))
             {
                 long loBnd, upBnd;
-                SafeArrayGetLBound(var_val.parray, 1, &loBnd);
-                SafeArrayGetUBound(var_val.parray, 1, &upBnd);
-
-                long cnt = upBnd - loBnd;
-                for (int i = 0; i <= cnt; ++i)
+                // Both bound queries must succeed: a failed one
+                // leaves its output uninitialized, and looping
+                // between garbage bounds would read past the array
+                // (or skip it) while looking like a normal read
+                if (FAILED(SafeArrayGetLBound(var_val.parray, 1, &loBnd)) ||
+                    FAILED(SafeArrayGetUBound(var_val.parray, 1, &upBnd)))
                 {
-                    BSTR lVal = (BSTR)pVals[i];
-                    data += (lVal);
-                    if (i != cnt) {
-                        data += L",";
+                    m_bReadFailed = true;
+                    LogReport(S_OK, L"%ws cannot read the bounds of %ws",
+                             WFUNCTION, propName.c_str());
+                }
+                else
+                {
+                    long cnt = upBnd - loBnd;
+                    for (int i = 0; i <= cnt; ++i)
+                    {
+                        BSTR lVal = (BSTR)pVals[i];
+                        data += (lVal);
+                        if (i != cnt) {
+                            data += L",";
+                        }
                     }
                 }
                 SafeArrayUnaccessData(var_val.parray);
             }
+            else
+            {
+                m_bReadFailed = true;
+                LogReport(hr, L"%ws cannot access the array of %ws",
+                         WFUNCTION, propName.c_str());
+            }
+        }
+        else if ((var_val.vt != VT_NULL) && (var_val.vt != VT_EMPTY))
+        {
+            // A null or empty variant is a legitimately unset
+            // setting (e.g. no default gateway), not a failure;
+            // any other type cannot be read as a string array
+            m_bReadFailed = true;
+            LogReport(S_OK, L"%ws %ws is not a string array (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
         }
     }
     else
     {
+        m_bReadFailed = true;
         LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     }
     return data;
@@ -284,6 +364,9 @@ std::wstring ManagementClass::GetSafeArrayProperty(std::wstring const& propName)
 
 bool ManagementClass::GetBoolProperty(std::wstring const& propName)
 {
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
     if (m_pclsObj != NULL)
     {
         CComVariant var_val;
@@ -295,7 +378,28 @@ bool ManagementClass::GetBoolProperty(std::wstring const& propName)
             return (var_val.boolVal == VARIANT_TRUE);
         }
 
+        // The read failed or returned a type other than VT_BOOL:
+        // the returned false is a default, not a real value, and a
+        // caller that feeds it into a filter decision would read a
+        // failed read as "disabled"
+        m_bReadFailed = true;
+        // Log the actual cause: this branch is a read failure, not a
+        // null-object problem, and the generic message below would
+        // point whoever reads the log at the wrong thing
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
+        }
+        else
+        {
+            LogReport(S_OK, L"%ws %ws is not a VT_BOOL value (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
+        }
+        return false;
     }
+
+    m_bReadFailed = true;
     LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     return false;
 }
@@ -339,8 +443,53 @@ int ManagementClass::GetIntProperty(std::wstring const& propName)
     return 0;
 }
 
+int ManagementClass::GetUint8Property(std::wstring const& propName)
+{
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
+    if (m_pclsObj != NULL)
+    {
+        CComVariant var_val;
+        HRESULT hr;
+
+        hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
+        if (SUCCEEDED(hr) && (var_val.vt == VT_UI1))
+        {
+            return (int)var_val.bVal;
+        }
+        // The read failed or returned a type other than VT_UI1:
+        // the returned 0 is a default, not a real value, and a caller
+        // that feeds it into a filter or a record would read a failed
+        // read as data (see GetIntProperty for the same contract)
+        m_bReadFailed = true;
+        // Log the actual cause: this branch is a read failure, not a
+        // null-object problem, and the generic message below would
+        // point whoever reads the log at the wrong thing
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
+        }
+        else
+        {
+            LogReport(S_OK, L"%ws %ws is not a VT_UI1 value (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
+        }
+        return 0;
+    }
+
+    m_bReadFailed = true;
+    LogReport(S_OK, L"%ws m_pclsObj = NULL for %ws",
+             WFUNCTION, propName.c_str());
+    return 0;
+}
+
 long ManagementClass::GetLongProperty(std::wstring const& propName)
 {
+    // Cleared per call so the flag always reflects the most recent
+    // read: the callers check it immediately after the Get* call
+    m_bReadFailed = false;
     if (m_pclsObj != NULL)
     {
         CComVariant var_val;
@@ -349,9 +498,28 @@ long ManagementClass::GetLongProperty(std::wstring const& propName)
         hr = m_pclsObj->Get(propName.c_str(), 0, &var_val, 0, 0);
         if (SUCCEEDED(hr) && (var_val.vt == VT_I8))
         {
-            return var_val.lVal;
+            return var_val.llVal;
         }
+        // The read failed or returned a type other than VT_I8:
+        // the returned 0 is a default, not a real value
+        m_bReadFailed = true;
+        // Log the actual cause: this branch is a read failure, not a
+        // null-object problem, and the generic message below would
+        // point whoever reads the log at the wrong thing
+        if (FAILED(hr))
+        {
+            LogReport(hr, L"%ws failed to read %ws",
+                     WFUNCTION, propName.c_str());
+        }
+        else
+        {
+            LogReport(S_OK, L"%ws %ws is not a VT_I8 value (vt %d)",
+                     WFUNCTION, propName.c_str(), var_val.vt);
+        }
+        return 0;
     }
+
+    m_bReadFailed = true;
     LogReport(S_OK, L"%ws m_pclsObj = NULL", WFUNCTION);
     return 0;
 }
