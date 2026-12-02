@@ -135,10 +135,20 @@ const int PREFIX_ORIGIN_MANUAL = 1;
 // (serialized only for statically configured IPv4 adapters), so a
 // leased IPv4 address is never captured and never re-applied as
 // static.  For a statically configured IPv4 adapter the same manual
-// address also rides the IPAddress array of the legacy block (the
-// source the current readers restore through the same NetTCPIP
-// path), so the reader dedups the two sources against each other
-// (ProcessIpv6Addr).
+// address also rides the IPAddress array of the legacy block - an
+// array that holds the stack-autoconfigured addresses of the
+// adapter (SLAAC, DHCPv6) just as much as the manual ones, because
+// Win32_NetworkAdapterConfiguration reports the whole list.  The
+// restore therefore splits its sources by the upgrade id header
+// (see ConfigRead::m_has_header): a tagged file restores its manual
+// IPv6 addresses from these records alone and never consults the
+// array's IPv6 entries (an empty record set means the capture
+// deliberately found no manual address), while a headerless file -
+// the legacy uninstall save of this writer, or any file written by
+// an earlier version - dedups the two sources against each other
+// (ProcessIpv6Addr) and classifies the merged list against the live
+// interface at restore time (SkipStackOwnedIPv6Addresses), because
+// a file without the header never recorded an origin.
 //
 // Cross-version, deliberately asymmetric like the 4-field route
 // record (see ROUTE_ACTIVE_FLAG above): the stock reader drops an
@@ -256,11 +266,15 @@ struct AdapterConfig
     // retry of an adapter whose routes are still pending
     bool ip_settings_applied = false;
 
-    // Set once an IPv6 address has been created on the matched
-    // adapter, index-paired with ipv6_addr: MSFT_NetIPAddress::Create
-    // is not idempotent (re-creating an address the interface
-    // already has fails), so a retry of a still-pending adapter must
-    // not re-create an address it already applied
+    // Set once an IPv6 address of the matched adapter is settled,
+    // index-paired with ipv6_addr: created on it, or confirmed by
+    // the legacy live-presence check (SkipStackOwnedIPv6Addresses)
+    // as already present - the stack owns it, or it is manual
+    // already.  MSFT_NetIPAddress::Create is not idempotent
+    // (re-creating an address the interface already has fails), so
+    // a retry of a still-pending adapter must not re-create an
+    // address it already applied, and a settled address must not be
+    // reported as a restoration failure either
     std::vector<bool> ipv6_addr_applied;
 
     unsigned int ip_conn_metr = 0;
@@ -295,6 +309,13 @@ protected:
     bool ProcessParametesAsVector(std::vector<std::wstring>& vector);
     bool ApplyAdapterConfig(AdapterConfig const& cfg);
     bool RestoreIPv6Addresses(AdapterConfig& cfg, int ifIndex);
+    // The headerless-file live-presence classification of the saved
+    // IPv6 addresses (see RestoreIPv6Addresses): marks every saved
+    // address the live stack already owns as settled.  Returns
+    // false when the live view could not be read after the check's
+    // own retries - the caller then creates nothing and reports the
+    // failure, it must never fall back to creating blindly
+    bool SkipStackOwnedIPv6Addresses(AdapterConfig& cfg, int ifIndex);
     bool RestoreRoutes(AdapterConfig& cfg, int ifIndex);
 private:
     // The address and subnet lists are passed explicitly, so the
@@ -311,6 +332,9 @@ private:
     bool IsValidIPv4Address(std::wstring const& address);
     bool IsLinkLocalIPv6Address(std::wstring const& address);
     bool HasStaticIpv6Address(AdapterConfig const& cfg);
+    // The comma-joined saved IPv6 addresses that are neither
+    // link-local nor settled: the list a failure summary names
+    std::wstring PendingIpv6AddressList(AdapterConfig const& cfg);
 protected:
     AdapterConfig cur;
     std::vector<AdapterConfig> adapters;
@@ -335,4 +359,23 @@ protected:
     // (UpgradeId) candidate is rejected wholesale, a legacy file
     // only drops the record
     bool m_route_parse_failed = false;
+    // Set once the provenance header has been seen and accepted:
+    // the new-vs-legacy discriminator of the IPv6 address
+    // restoration.  Every capture the writer takes for an upgrade
+    // run writes the header, and no file written by an earlier
+    // version ever has one, so its presence selects the restore
+    // source: a tagged file's manual IPv6 addresses are the
+    // origin-qualified IPV6ADDR records alone, and the IPv6 entries
+    // of the legacy IPAddress array are not parsed into the restore
+    // list at all - an empty record set means the capture
+    // deliberately found no manual address, and the automatic
+    // addresses riding the array are left un-restored by design.  A
+    // headerless file keeps the array-derived list and classifies
+    // it against the live interface instead
+    // (SkipStackOwnedIPv6Addresses).  A tagged file whose header
+    // record was lost to damage parses as legacy and takes that
+    // classification path - the safe direction: a manual address
+    // absent from the live interface is still created, and one the
+    // stack already owns is still skipped
+    bool m_has_header = false;
 };
