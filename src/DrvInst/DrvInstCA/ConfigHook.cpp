@@ -129,9 +129,10 @@ static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath)
     // Extracts one RCDATA script resource (ConfigHook.rc) into a uniquely
     // named temp file owned by this action's execution context
     // (the impersonated user for the immediate capture, SYSTEM for the
-    // deferred restore).  The caller deletes the file after the invoked
-    // script has exited - the executed copy must never be a lingering
-    // product file.
+    // deferred restore) and carrying the .ps1 extension PowerShell's
+    // -File switch demands (see below).  The caller deletes the file
+    // after the invoked script has exited - the executed copy must never
+    // be a lingering product file.
     HRESULT hr = S_OK;
     HMODULE hModule = NULL;
     HRSRC hResource = NULL;
@@ -140,6 +141,7 @@ static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath)
     DWORD cbData = 0;
     DWORD cbWritten = 0;
     wchar_t wzTempDir[MAX_PATH + 1] = {};
+    wchar_t wzTempBase[MAX_PATH + 20] = {};
     wchar_t wzTempFile[MAX_PATH + 20] = {};
     HANDLE hFile = INVALID_HANDLE_VALUE;
 
@@ -171,9 +173,31 @@ static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath)
     {
         ExitOnWin32Error(GetLastError(), hr, "failed to resolve the temp directory");
     }
-    if (!GetTempFileNameW(wzTempDir, L"VIO", 0, wzTempFile))
+    if (!GetTempFileNameW(wzTempDir, L"VIO", 0, wzTempBase))
     {
         ExitOnWin32Error(GetLastError(), hr, "failed to create a unique temp file name");
+    }
+
+    // Windows PowerShell's -File switch refuses to run a script whose
+    // path does not end in .ps1 (verified live in the builder smoke:
+    // PS 5.1 - the shell every supported guest ships - fails the
+    // invocation with exit 0xFFFF8000, which under the default check
+    // policy aborts the whole upgrade). GetTempFileNameW only ever
+    // produces <dir>\VIOxxxx.tmp, so the unique base it reserved is
+    // reused with the .ps1 extension PowerShell accepts. If the returned
+    // name unexpectedly lacks the .tmp tail, the .ps1 is appended to it
+    // instead - still a path -File runs.
+    {
+        size_t cchTempBase = lstrlenW(wzTempBase);
+        if (cchTempBase > 4 && wcscmp(wzTempBase + cchTempBase - 4, L".tmp") == 0)
+        {
+            StringCchCopyNW(wzTempFile, ARRAYSIZE(wzTempFile), wzTempBase, cchTempBase - 4);
+        }
+        else
+        {
+            StringCchCopyW(wzTempFile, ARRAYSIZE(wzTempFile), wzTempBase);
+        }
+        StringCchCatW(wzTempFile, ARRAYSIZE(wzTempFile), L".ps1");
     }
 
     hFile = CreateFileW(wzTempFile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
@@ -181,6 +205,12 @@ static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath)
     {
         ExitOnWin32Error(GetLastError(), hr, "failed to open the temp script file for writing");
     }
+    // The real script file exists now - GetTempFileNameW's zero-byte
+    // .tmp placeholder is redundant and is removed while the unique base
+    // is still claimed by the open handle (belt and braces against a
+    // concurrent GetTempFileNameW reusing the base).
+    DeleteFileW(wzTempBase);
+
     if (!WriteFile(hFile, pvData, cbData, &cbWritten, NULL))
     {
         ExitOnWin32Error(GetLastError(), hr, "failed to write the temp script file");
@@ -201,13 +231,22 @@ LExit:
     {
         CloseHandle(hFile);
     }
-    // GetTempFileNameW has created the file on disk before the later
-    // steps can fail; a failed extraction must not litter the temp
-    // directory. On success the file belongs to the caller (RunConfigScript
-    // deletes it after the invoked script exits).
-    if (FAILED(hr) && wzTempFile[0] != L'\0')
+    // GetTempFileNameW has created the zero-byte placeholder on disk (and
+    // the derived .ps1 file once writing started); a failed extraction
+    // must not litter the temp directory. On success the .ps1 file
+    // belongs to the caller (RunConfigScript deletes it after the invoked
+    // script exits) and the placeholder is already gone. Re-deleting an
+    // already-removed file is a harmless no-op.
+    if (FAILED(hr))
     {
-        DeleteFileW(wzTempFile);
+        if (wzTempFile[0] != L'\0')
+        {
+            DeleteFileW(wzTempFile);
+        }
+        if (wzTempBase[0] != L'\0')
+        {
+            DeleteFileW(wzTempBase);
+        }
     }
     return hr;
 }
