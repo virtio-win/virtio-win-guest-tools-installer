@@ -11,8 +11,15 @@
 // Editing a script here without the other copy is impossible by
 // construction - both reference THIS file.
 //
-// The resource names are matched by FindResourceW in ConfigHook.cpp
-// (quoted names - literal strings, never preprocessor tokens).
+// The resources are addressed by NUMERIC id (ConfigHookResourceIds.h,
+// shared with ConfigHook.cpp).  Do NOT spell the ids as quoted strings:
+// rc.exe's treatment of string resource names is not uniform across
+// toolset versions - the EWDK 26100 rc.exe was observed emitting a quoted
+// name WITH the quote characters inside the emitted name, which
+// FindResourceW misses with ERROR_RESOURCE_NAME_NOT_FOUND.  Ordinals are
+// unambiguous in every rc.exe.
 
-"EXPORT_HOOK_PS1" RCDATA "../../Scripts/Export-NetConfig.ps1"
-"RESTORE_HOOK_PS1" RCDATA "../../Scripts/Restore-NetConfig.ps1"
+#include "ConfigHookResourceIds.h"
+
+CONFIG_HOOK_EXPORT_RESOURCE_ID RCDATA "../../Scripts/Export-NetConfig.ps1"
+CONFIG_HOOK_RESTORE_RESOURCE_ID RCDATA "../../Scripts/Restore-NetConfig.ps1"
