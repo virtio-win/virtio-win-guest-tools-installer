@@ -270,12 +270,10 @@
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="ConfigClass.cpp" />
-    <ClCompile Include="ConfigFile.cpp" />
+    <ClCompile Include="ConfigHook.cpp" />
     <ClCompile Include="CustomAction.cpp" />
     <ClCompile Include="DevProps.cpp" />
     <ClCompile Include="LogReport.cpp" />
-    <ClCompile Include="ManagementClass.cpp" />
     <ClCompile Include="stdafx.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x86'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
@@ -289,11 +287,11 @@
     <None Include="CustomAction.def" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="ConfigClass.h" />
-    <ClInclude Include="ConfigFile.h" />
     <ClInclude Include="DevProps.h" />
-    <ClInclude Include="ManagementClass.h" />
     <ClInclude Include="stdafx.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="ConfigHook.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="$(WixNativeCATargetsPath)" Condition=" '$(WixNativeCATargetsPath)' != '' " />

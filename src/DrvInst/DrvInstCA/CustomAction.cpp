@@ -27,7 +27,6 @@
  * SUCH DAMAGE.
  */
 #include "stdafx.h"
-#include "ConfigClass.h"
 #include "DevProps.h"
 
 
@@ -37,62 +36,8 @@ enum eInstallDriverQuery { feqComponent = 1, feqFileName, feqDirectory, feqFlags
 const UINT COST_DRIVER_EXCEPTION = 200000;
 
 
-static HRESULT Save(const PCWSTR filename);
-static HRESULT Restore(const PCWSTR filename);
 static HRESULT Install(const PCWSTR filename, bool* bReboorNeeded);
 static HRESULT Uninstall(const PCWSTR filename, bool* bReboorNeeded, bool bKeepDevices);
-
-UINT __stdcall SaveSettings(
-    MSIHANDLE hInstall
-)
-{
-    HRESULT hr = S_OK;
-    UINT er = ERROR_SUCCESS;
-    LPWSTR pszCustomActionData = NULL;
-
-    hr = WcaInitialize(hInstall, "SaveSettings");
-    ExitOnFailure(hr, "Failed to initialize");
-
-    WcaLog(LOGMSG_STANDARD, "SaveSettings Initialized.");
-
-    hr = WcaGetProperty(L"CustomActionData", &pszCustomActionData);
-    ExitOnFailure(hr, "Failed to get Custom Action Data.");
-    WcaLog(LOGMSG_STANDARD, "Custom Action Data = '%ws'.", pszCustomActionData);
-
-    hr = Save(pszCustomActionData);
-    ExitOnFailure(hr, "Custom action failed");
-
-LExit:
-    ReleaseStr(pszCustomActionData);
-    er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
-    return WcaFinalize(er);
-}
-
-UINT __stdcall RestoreSettings(
-    MSIHANDLE hInstall
-)
-{
-    HRESULT hr = S_OK;
-    UINT er = ERROR_SUCCESS;
-    LPWSTR pszCustomActionData = NULL;
-
-    hr = WcaInitialize(hInstall, "RestoreSettings");
-    ExitOnFailure(hr, "Failed to initialize");
-
-    WcaLog(LOGMSG_STANDARD, "RestoreSettings Initialized.");
-
-    hr = WcaGetProperty(L"CustomActionData", &pszCustomActionData);
-    ExitOnFailure(hr, "Failed to get Custom Action Data.");
-    WcaLog(LOGMSG_STANDARD, "Custom Action Data = '%ws'.", pszCustomActionData);
-
-    hr = Restore(pszCustomActionData);
-    ExitOnFailure(hr, "Custom action failed");
-
-LExit:
-    ReleaseStr(pszCustomActionData);
-    er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
-    return WcaFinalize(er);
-}
 
 /* RHEL-317640: derive the in-place hop verdict for THIS install.
  *
@@ -260,7 +205,6 @@ LExit:
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
     return WcaFinalize(er);
 }
-
 UINT __stdcall ProcessPackages(
     MSIHANDLE hInstall
     )
@@ -633,70 +577,6 @@ extern "C" BOOL WINAPI DllMain(
     }
 
     return TRUE;
-}
-
-HRESULT Save(const PCWSTR filename)
-{
-    LogReport(S_OK, L"%ws filename = %ws", WFUNCTION, filename);
-    ConfigWrite* cfg = new ConfigWrite(filename);
-    if (!cfg->Init(false)) {
-        delete cfg;
-        LogReport(S_OK, L"cfg Init failed");
-        return E_FAIL;
-    }
-    if (!cfg->Run())
-    {
-        LogReport(S_OK, L"%ws configuration capture failed", WFUNCTION);
-    }
-    delete cfg;
-    return S_OK;
-}
-
-HRESULT Restore(const PCWSTR filename)
-{
-    ConfigRead* cfg = new ConfigRead(filename);
-    if (!cfg->Init(true)) {
-        delete cfg;
-        return S_OK;  // best effort — missing file is not an error
-    }
-    if (cfg->Run())
-    {
-        if (cfg->RestoredCount() == cfg->AdapterCount() &&
-            cfg->RoutesRestoredCount() == cfg->RoutesTotalCount() &&
-            !cfg->IpConfigFailed())
-        {
-            LogReport(S_OK, L"%ws restored the settings from %ws "
-                     L"(%d of %d adapter(s) matched)", WFUNCTION, filename,
-                     (int)cfg->RestoredCount(), (int)cfg->AdapterCount());
-        }
-        else
-        {
-            // The tail names what did not make it back: the missing
-            // routes and the IP settings that failed to reapply -
-            // unlike the counts, which only count matched adapters
-            std::wstring failed;
-            if (cfg->RoutesRestoredCount() < cfg->RoutesTotalCount())
-            {
-                failed = L", routes not restored: " + cfg->FailedRoutes();
-            }
-            if (cfg->IpConfigFailed())
-            {
-                failed += L", the IP configuration failed on one or more adapter(s)";
-            }
-            LogReport(S_OK, L"%ws partially restored the settings from %ws "
-                     L"(%d of %d adapter(s) matched, %d of %d route(s)%ws)",
-                     WFUNCTION, filename,
-                     (int)cfg->RestoredCount(), (int)cfg->AdapterCount(),
-                     (int)cfg->RoutesRestoredCount(), (int)cfg->RoutesTotalCount(),
-                     failed.c_str());
-        }
-    }
-    else
-    {
-        LogReport(S_OK, L"%ws cannot use %ws", WFUNCTION, filename);
-    }
-    delete cfg;
-    return S_OK;
 }
 
 HRESULT Install(const PCWSTR filename, bool* bReboorNeeded)

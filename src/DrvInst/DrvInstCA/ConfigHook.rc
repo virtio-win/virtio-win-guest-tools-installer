@@ -1,0 +1,18 @@
+// ConfigHook.rc - embeds the built-in network-configuration capture and
+// restore scripts into DrvInstCA.dll as RCDATA resources.
+//
+// One build-time source feeds both shipped copies of the pair:
+//   * these RCDATA entries are the EXECUTED copy (extracted to a temp file
+//     at runtime by ConfigHook.cpp - a deferred, rollback or
+//     uninstall-context custom action cannot rely on files sitting in the
+//     (half-removed) product directory), and
+//   * the same files under src/Scripts are installed readable at
+//     [INSTALLERDIR]Scripts\ for administrators (netconfigScripts.wxs).
+// Editing a script here without the other copy is impossible by
+// construction - both reference THIS file.
+//
+// The resource names are matched by FindResourceW in ConfigHook.cpp
+// (quoted names - literal strings, never preprocessor tokens).
+
+"EXPORT_HOOK_PS1" RCDATA "../../Scripts/Export-NetConfig.ps1"
+"RESTORE_HOOK_PS1" RCDATA "../../Scripts/Restore-NetConfig.ps1"

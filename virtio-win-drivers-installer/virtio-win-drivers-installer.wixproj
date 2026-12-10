@@ -12,6 +12,16 @@
   -->
   <PropertyGroup>
     <InstallerVersion Condition=" '$(InstallerVersion)' == '' ">0.1.0</InstallerVersion>
+    <!--
+      The failure policy of the configuration capture (CA_ConfigHookCapture, Return=):
+      "check" aborts the upgrade BEFORE anything is removed when the capture fails -
+      an aborted upgrade leaves the machine intact on the old product, which is the
+      safer default for a mechanism that exists to protect the configuration.
+      "ignore" continues without a backup (loud log, the churn proceeds, the manual
+      script pair is the recovery). Release engineering may flip this per-channel;
+      VIO_CONFIG_HOOK_DISABLE=1 remains the runtime escape hatch either way.
+    -->
+    <ConfigHookPolicy Condition=" '$(ConfigHookPolicy)' == '' ">check</ConfigHookPolicy>
     <VirtioWinDriversPath Condition=" '$(VirtioWinDriversPath)' == '' ">C:\virtio-win-drivers</VirtioWinDriversPath>
     <!--
       The in-place hop classification needs no version parameter: the
@@ -24,7 +34,7 @@
       through its always-installed root feature, so no threshold has to
       be tracked against anyone's versioning schema.
     -->
-    <DefineConstants>Version=$(InstallerVersion);virtio_path=$(VirtioWinDriversPath)</DefineConstants>
+    <DefineConstants>Version=$(InstallerVersion);ConfigHookPolicy=$(ConfigHookPolicy);virtio_path=$(VirtioWinDriversPath)</DefineConstants>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x64' ">
     <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath>

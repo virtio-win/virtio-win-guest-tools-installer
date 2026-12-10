@@ -335,4 +335,175 @@ def test_upgrade_table_shape(get_msis):
         assert len(rows) == 2, (
             "expected exactly the two MajorUpgrade rows, found %d" % len(rows)
         )
+# The configuration-hook sequence: the capture (CA_ConfigHookCapture) is an
+# IMMEDIATE custom action deliberately sequenced between InstallInitialize
+# and RemoveExistingProducts - the pre-churn capture slot.  MSI error 2613
+# makes an in-script (deferred/rollback/commit) custom action in that
+# window fatal on real upgrades (fresh installs hide it, because
+# RemoveExistingProducts no-ops there), so the window must stay free of
+# in-script actions.  msidbCustomActionTypeInScript = 0x400.
+CUSTOMACTION_TYPE_IN_SCRIPT = 0x400
+
+# The canonical configuration backup, spelled identically in the Type-51
+# arm rows (properties.wxs) and in the immediate capture (ConfigHook.cpp,
+# CONFIG_HOOK_BACKUP_RELPATH, resolved from CommonAppDataFolder).  The
+# deferred restore receives its path pre-expanded through
+# CustomActionData, the capture composes it from the live session - the
+# test pins the two spellings to each other.
+CONFIG_HOOK_BACKUP_FILE = "Virtio-Win\\netconfig-backup.json"
+
+CONFIG_HOOK_CAPTURE_CONDITION = (
+    "WIX_UPGRADE_DETECTED AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE"
+)
+CONFIG_HOOK_RESTORE_CONDITION = (
+    "NOT Installed AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE"
+)
+
+
+def test_no_in_script_custom_action_before_remove_existing_products(get_msis):
+    """
+    The 2613 invariant: no in-script (deferred/rollback/commit) custom
+    action may be sequenced between InstallInitialize and
+    RemoveExistingProducts (InstallExecuteSequence table), or every real
+    upgrade dies with error 2613.  The pre-REP window in this package holds
+    exactly CA_ConfigHookCapture - and the capture must stay IMMEDIATE.
+    """
+    for msi in get_msis:
+        seq = msi.get_table("InstallExecuteSequence")
+        ca = msi.get_table("CustomAction")
+        install_initialize = int(seq.get_row("InstallInitialize")[1])
+        remove_existing = int(seq.get_row("RemoveExistingProducts")[1])
+        window = [
+            action
+            for action, row in seq.rows.items()
+            if action in ca.rows
+            and install_initialize < int(row[1]) < remove_existing
+        ]
+        for action in window:
+            assert int(ca.get_row(action)[0]) & CUSTOMACTION_TYPE_IN_SCRIPT == 0, (
+                "%s: custom action %s is in-script inside the "
+                "InstallInitialize..RemoveExistingProducts window "
+                "(MSI error 2613)" % (msi.get_arch(), action)
+            )
+        assert "CA_ConfigHookCapture" in window, (
+            "%s: the configuration capture is not sequenced before "
+            "RemoveExistingProducts - the pre-churn capture slot is "
+            "empty" % msi.get_arch()
+        )
+
+
+def test_config_hook_custom_actions(get_msis):
+    """
+    The configuration-hook custom action rows: entry points against the
+    CA DLL, the execution context of each action (immediate capture,
+    SYSTEM-elevated deferred restore with the best-effort Continue flag,
+    SYSTEM-elevated rollback twin), and the Type-51 arm rows that compose
+    the deferred CustomActionData - both must aim the deferred actions at
+    the same canonical backup file the immediate capture writes.
+    """
+    for msi in get_msis:
+        ca = msi.get_table("CustomAction")
+        for action, entry in (
+            ("CA_ConfigHookCapture", "ConfigHookCapture"),
+            ("CA_ConfigHookRestore", "ConfigHookRestore"),
+            ("CA_ConfigHookRollbackRestore", "ConfigHookRollbackRestore"),
+        ):
+            row = ca.get_row(action)
+            assert row[2] == entry, (
+                "%s: %s does not point at DllEntry %s" % (msi.get_arch(), action, entry)
+            )
+        # the capture is immediate (its Return policy is the build-time
+        # ConfigHookPolicy knob and may flip the Continue bit - only the
+        # in-script bit is invariant here)
+        assert int(ca.get_row("CA_ConfigHookCapture")[0]) & CUSTOMACTION_TYPE_IN_SCRIPT == 0, (
+            "%s: the configuration capture must be an immediate action" % msi.get_arch()
+        )
+        # the deferred restore: InScript + NoImpersonate (SYSTEM) + Continue
+        restore_type = int(ca.get_row("CA_ConfigHookRestore")[0])
+        assert restore_type & CUSTOMACTION_TYPE_IN_SCRIPT, (
+            "%s: the configuration restore must be deferred" % msi.get_arch()
+        )
+        assert restore_type & 0x800, (
+            "%s: the configuration restore must run as SYSTEM" % msi.get_arch()
+        )
+        assert restore_type & 0x40, (
+            "%s: the configuration restore must be best-effort (Continue)" % msi.get_arch()
+        )
+        # the rollback twin: InScript + NoImpersonate + Rollback
+        rollback_type = int(ca.get_row("CA_ConfigHookRollbackRestore")[0])
+        assert rollback_type & CUSTOMACTION_TYPE_IN_SCRIPT, (
+            "%s: the rollback restore twin must be an in-script action" % msi.get_arch()
+        )
+        assert rollback_type & 0x800, (
+            "%s: the rollback restore twin must run as SYSTEM" % msi.get_arch()
+        )
+        assert rollback_type & 0x100, (
+            "%s: the rollback restore twin must carry the rollback flag" % msi.get_arch()
+        )
+        # the Type-51 arm rows: CustomActionData = backup path + the
+        # override-script slot, '|'-separated, aimed at the deferred pair
+        for arm, deferred in (
+            ("CA_SetVioConfigHookArms", "CA_ConfigHookRestore"),
+            ("CA_SetVioConfigHookRollbackArms", "CA_ConfigHookRollbackRestore"),
+        ):
+            row = ca.get_row(arm)
+            assert int(row[0]) == 51, (
+                "%s: %s must be a Type-51 property-set row" % (msi.get_arch(), arm)
+            )
+            assert row[1] == deferred, (
+                "%s: %s must set the CustomActionData of %s" % (msi.get_arch(), arm, deferred)
+            )
+            assert row[2] == (
+                "[CommonAppDataFolder]"
+                + CONFIG_HOOK_BACKUP_FILE
+                + "|[VIO_CONFIG_HOOK_RESTORE]"
+            ), (
+                "%s: %s must arm %s with the canonical backup file (%s) "
+                "and the VIO_CONFIG_HOOK_RESTORE override slot"
+                % (msi.get_arch(), arm, deferred, CONFIG_HOOK_BACKUP_FILE)
+            )
+
+
+def test_config_hook_sequence(get_msis):
+    """
+    The configuration-hook InstallExecuteSequence rows and their gating
+    conditions: the capture runs on the upgrade-driven field hop only
+    (WIX_UPGRADE_DETECTED AND NOT VIO_INPLACE_HOP), inside the pre-REP
+    window; the restore and its rollback twin run on fresh installs and
+    field hops (NOT Installed AND NOT VIO_INPLACE_HOP); VIO_CONFIG_HOOK_DISABLE
+    silences all three; each Type-51 arm row precedes the action it arms.
+    """
+    for msi in get_msis:
+        seq = msi.get_table("InstallExecuteSequence")
+        capture = seq.get_row("CA_ConfigHookCapture")
+        assert capture[0] == CONFIG_HOOK_CAPTURE_CONDITION, (
+            "%s: the capture condition changed: %s" % (msi.get_arch(), capture[0])
+        )
+        install_initialize = int(seq.get_row("InstallInitialize")[1])
+        remove_existing = int(seq.get_row("RemoveExistingProducts")[1])
+        assert install_initialize < int(capture[1]) < remove_existing, (
+            "%s: the capture is not inside the pre-RemoveExistingProducts "
+            "window" % msi.get_arch()
+        )
+        restore = seq.get_row("CA_ConfigHookRestore")
+        assert restore[0] == CONFIG_HOOK_RESTORE_CONDITION, (
+            "%s: the restore condition changed: %s" % (msi.get_arch(), restore[0])
+        )
+        assert int(restore[1]) < int(seq.get_row("InstallFinalize")[1]), (
+            "%s: the restore must precede InstallFinalize" % msi.get_arch()
+        )
+        rollback = seq.get_row("CA_ConfigHookRollbackRestore")
+        assert rollback[0] == CONFIG_HOOK_RESTORE_CONDITION, (
+            "%s: the rollback twin condition changed: %s" % (msi.get_arch(), rollback[0])
+        )
+        assert int(rollback[1]) > int(seq.get_row("RemoveFiles")[1]), (
+            "%s: the rollback twin must run after RemoveFiles (early in "
+            "the rollback playback)" % msi.get_arch()
+        )
+        assert int(seq.get_row("CA_SetVioConfigHookArms")[1]) < int(restore[1]), (
+            "%s: the arm row must precede the restore it arms" % msi.get_arch()
+        )
+        assert int(seq.get_row("CA_SetVioConfigHookRollbackArms")[1]) < int(rollback[1]), (
+            "%s: the rollback arm row must precede the twin it arms" % msi.get_arch()
+        )
 

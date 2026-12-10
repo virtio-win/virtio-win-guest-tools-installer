@@ -20,6 +20,7 @@
             <PropertyRef Id="Set_CurrentBuildNumber" />
             <PropertyRef Id="Set_Old_WGT_props" />
             <PropertyRef Id="DriverInstallActions" />
+            <PropertyRef Id="NetconfigScripts" />
             <!-- AllowSameVersionUpgrades stays unset for the same reason
                  it always has: a major upgrade here removes only
                  strictly older related products, and same-version
