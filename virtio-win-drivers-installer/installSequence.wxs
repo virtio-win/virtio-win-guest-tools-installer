@@ -106,10 +106,14 @@
                  twin re-applies the full configuration mid-rollback. A
                  missing backup is a benign no-op inside the CA, keeping
                  the twin silent on rolled-back fresh installs and
-                 in-place hops. Sequenced after RemoveFiles so it runs
-                 EARLY in the rollback playback (the player walks the
-                 sequence backwards), ahead of the driver-install
-                 rollback that re-binds the old driver. -->
+                 in-place hops. The slot (after RemoveFiles) is
+                 byte-identical to the legacy restore pair's rollback
+                 twin; the re-apply is MAC-keyed and idempotent, so it is
+                 correct against whichever adapter state exists at its
+                 moment in the rollback playback - the old product's own
+                 rollback restore (vintage viocfg IPs, at best) and this
+                 full-set one re-apply the same source configuration in
+                 either order, exactly as the hook design documents. -->
             <Custom Action='CA_ConfigHookRollbackRestore' After='RemoveFiles' Condition="NOT Installed AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
             <Custom Action='CA_SetVioConfigHookRollbackArms' Before='CA_ConfigHookRollbackRestore' />
             <Custom Action='CA_ScheduleReboot' After='InstallFinalize' Condition='REMOVE&lt;&gt;"ALL" AND REINSTALL&lt;&gt;"" AND REINSTALLMODE&lt;&gt;""' />

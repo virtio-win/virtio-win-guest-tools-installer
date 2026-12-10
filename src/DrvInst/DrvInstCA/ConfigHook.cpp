@@ -176,9 +176,14 @@ static HRESULT ExtractResourceToTemp(LPCWSTR pszResourceName, LPWSTR* ppszTempPa
     {
         ExitOnWin32Error(GetLastError(), hr, "failed to open the temp script file for writing");
     }
-    if (!WriteFile(hFile, pvData, cbData, &cbWritten, NULL) || cbWritten != cbData)
+    if (!WriteFile(hFile, pvData, cbData, &cbWritten, NULL))
     {
-        ExitOnWin32Error((cbWritten != cbData) ? ERROR_WRITE_FAULT : GetLastError(), hr, "failed to write the temp script file");
+        ExitOnWin32Error(GetLastError(), hr, "failed to write the temp script file");
+    }
+    if (cbWritten != cbData)
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        ExitOnFailure(hr, "failed to write the entire temp script file (short write)");
     }
     hr = StrAllocString(ppszTempPath, wzTempFile, 0);
     ExitOnFailure(hr, "failed to copy the temp script path");
@@ -190,6 +195,14 @@ LExit:
     if (hFile != INVALID_HANDLE_VALUE)
     {
         CloseHandle(hFile);
+    }
+    // GetTempFileNameW has created the file on disk before the later
+    // steps can fail; a failed extraction must not litter the temp
+    // directory. On success the file belongs to the caller (RunConfigScript
+    // deletes it after the invoked script exits).
+    if (FAILED(hr) && wzTempFile[0] != L'\0')
+    {
+        DeleteFileW(wzTempFile);
     }
     return hr;
 }
@@ -243,11 +256,19 @@ static void ReadScriptTranscript(LPCWSTR pszLogPath, std::wstring& wsOutput)
         DWORD cbToRead = (liSize.QuadPart > (LONGLONG)CONFIG_HOOK_TRANSCRIPT_MAX_BYTES)
                        ? CONFIG_HOOK_TRANSCRIPT_MAX_BYTES
                        : (DWORD)liSize.QuadPart;
+        // Keep the TAIL: failure blocks and summaries live at the end of
+        // a script's output. A failed seek downgrades to a plain
+        // head-read WITHOUT the truncation note - the re-emit must never
+        // claim a tail it did not actually capture.
+        BOOL bTailOnly = FALSE;
         if (liSize.QuadPart > (LONGLONG)cbToRead)
         {
             LARGE_INTEGER liOffset = {};
             liOffset.QuadPart = liSize.QuadPart - (LONGLONG)cbToRead;
-            SetFilePointerEx(hFile, liOffset, NULL, FILE_BEGIN);
+            bTailOnly = SetFilePointerEx(hFile, liOffset, NULL, FILE_BEGIN);
+        }
+        if (bTailOnly)
+        {
             wsOutput = L"...(the beginning of the transcript is truncated - the full transcript is in the file)\n";
         }
         std::string szBuffer(cbToRead, '\0');
@@ -291,6 +312,8 @@ static void TerminateScriptProcessTree(HANDLE hProcess, DWORD dwProcessId)
     LPWSTR pszCmdLine = NULL;
     STARTUPINFOW si = {};
     PROCESS_INFORMATION pi = {};
+
+    si.cb = sizeof(si);
 
     if (ExpandEnvironmentStringsW(CONFIG_HOOK_TASKKILL, wzTaskKill, ARRAYSIZE(wzTaskKill)) > 0 &&
         wzTaskKill[0] != L'\0')
@@ -645,15 +668,19 @@ UINT __stdcall ConfigHookRollbackRestore(
 {
     // The rollback twin of ConfigHookRestore: when a field-hop install
     // rolls back, the machine is left with re-created devices (the
-    // rollback of the driver install re-binds the old driver over the
-    // still-present devnodes) - the JSON captured before RemoveExistingProducts
-    // is still on disk (an immediate action's file writes persist outside
-    // the transaction), and re-applying it here restores the full
-    // configuration the old product's own rollback cannot (pre-hook
-    // vintages restore IPs only, at best).  Same contract as the restore:
-    // a missing backup is a benign success (kept silent on fresh installs
-    // and in-place hops by the authoring), a script failure is loud but
-    // never fails the rollback.
+    // driver rollbacks unwind the new staging while the old product's
+    // own rollback machinery re-binds the old driver over the
+    // still-present devnodes) - the JSON captured before
+    // RemoveExistingProducts is still on disk (an immediate action's
+    // file writes persist outside the transaction), and re-applying it
+    // here restores the full configuration the old product's own
+    // rollback cannot (pre-hook vintages restore IPs only, at best).
+    // The re-apply is MAC-keyed and idempotent, so it is correct against
+    // whichever adapter state exists at its moment in the rollback
+    // playback.  Same contract as the restore: a missing backup is a
+    // benign success (kept silent on fresh installs and in-place hops
+    // by the authoring), a script failure is loud but never fails the
+    // rollback.
     HRESULT hr = S_OK;
     UINT er = ERROR_SUCCESS;
     LPWSTR pszCustomActionData = NULL;
