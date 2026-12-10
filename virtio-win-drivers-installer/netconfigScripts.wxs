@@ -17,12 +17,12 @@
         <Property Id="NetconfigScripts" Value="1" />
         <ComponentGroup Id="CMPG_netconfig_scripts" Directory="SCRIPTS">
             <Component Id="CMP_netconfig_export_script" Guid='*'>
-                <File Id='file_Export-NetConfig.ps1'
+                <File Id='file_ExportNetConfig.ps1'
                     Source='../src/Scripts/Export-NetConfig.ps1'
                     KeyPath='yes'/>
             </Component>
             <Component Id="CMP_netconfig_restore_script" Guid='*'>
-                <File Id='file_Restore-NetConfig.ps1'
+                <File Id='file_RestoreNetConfig.ps1'
                     Source='../src/Scripts/Restore-NetConfig.ps1'
                     KeyPath='yes'/>
             </Component>

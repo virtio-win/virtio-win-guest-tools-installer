@@ -29,6 +29,7 @@
  * SUCH DAMAGE.
  */
 #include "stdafx.h"
+#include "ConfigHookResourceIds.h"
 
 // A thin launcher: this custom action never inspects the network
 // configuration - it extracts the embedded capture/restore script (or takes
@@ -36,8 +37,10 @@
 // canonical backup file as -Path, enforces a wall clock, and mirrors the
 // script transcript into the MSI log.  All configuration logic lives in
 // the scripts:
-//   src/Scripts/Export-NetConfig.ps1  (RCDATA EXPORT_HOOK_PS1, ConfigHook.rc)
-//   src/Scripts/Restore-NetConfig.ps1 (RCDATA RESTORE_HOOK_PS1)
+//   src/Scripts/Export-NetConfig.ps1  (RCDATA id
+//        CONFIG_HOOK_EXPORT_RESOURCE_ID, ConfigHook.rc)
+//   src/Scripts/Restore-NetConfig.ps1 (RCDATA id
+//        CONFIG_HOOK_RESTORE_RESOURCE_ID)
 // The scripts are the same files the MSI installs readable at
 // [INSTALLERDIR]Scripts\ (netconfigScripts.wxs); the RCDATA copy exists
 // because a deferred, rollback or uninstall-context custom action cannot
@@ -57,8 +60,10 @@ static const DWORD CONFIG_HOOK_SCRIPT_TIMEOUT_MS = 300 * 1000;
 static const size_t CONFIG_HOOK_TRANSCRIPT_TAIL_CHARS = 4096;
 static const DWORD CONFIG_HOOK_TRANSCRIPT_MAX_BYTES = 256 * 1024;
 
-static const wchar_t CONFIG_HOOK_EXPORT_RESOURCE[] = L"EXPORT_HOOK_PS1";
-static const wchar_t CONFIG_HOOK_RESTORE_RESOURCE[] = L"RESTORE_HOOK_PS1";
+// The embedded-script resource ids live in ConfigHookResourceIds.h, shared
+// with ConfigHook.rc so the .rc and the FindResourceW lookup can never
+// drift apart (and numeric ids sidestep rc.exe's non-uniform handling of
+// quoted string resource names - see that header).
 
 // The canonical backup file, relative to CommonAppDataFolder.  This is the
 // scripts' own default path, so a manual pre-upgrade export and the
@@ -119,7 +124,7 @@ static HRESULT EnsureParentDirectory(LPCWSTR pszPath)
     return S_OK;
 }
 
-static HRESULT ExtractResourceToTemp(LPCWSTR pszResourceName, LPWSTR* ppszTempPath)
+static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath)
 {
     // Extracts one RCDATA script resource (ConfigHook.rc) into a uniquely
     // named temp file owned by this action's execution context
@@ -149,7 +154,7 @@ static HRESULT ExtractResourceToTemp(LPCWSTR pszResourceName, LPWSTR* ppszTempPa
         ExitOnWin32Error(GetLastError(), hr, "failed to get this DLL's module handle");
     }
 
-    hResource = FindResourceW(hModule, pszResourceName, RT_RCDATA);
+    hResource = FindResourceW(hModule, MAKEINTRESOURCEW(wResourceId), RT_RCDATA);
     ExitOnNullWithLastError(hResource, hr, "failed to find the embedded script resource");
     hResourceData = LoadResource(hModule, hResource);
     ExitOnNullWithLastError(hResourceData, hr, "failed to load the embedded script resource");
@@ -188,8 +193,8 @@ static HRESULT ExtractResourceToTemp(LPCWSTR pszResourceName, LPWSTR* ppszTempPa
     hr = StrAllocString(ppszTempPath, wzTempFile, 0);
     ExitOnFailure(hr, "failed to copy the temp script path");
 
-    LogReport(S_OK, L"the built-in script resource '%s' was extracted to '%s' (%u byte(s))",
-        pszResourceName, wzTempFile, cbData);
+    LogReport(S_OK, L"the built-in script resource (id %u) was extracted to '%s' (%u byte(s))",
+        (DWORD)wResourceId, wzTempFile, cbData);
 
 LExit:
     if (hFile != INVALID_HANDLE_VALUE)
@@ -344,7 +349,7 @@ static void TerminateScriptProcessTree(HANDLE hProcess, DWORD dwProcessId)
 static HRESULT RunConfigScript(
     LPCWSTR pszJsonPath,
     LPCWSTR pszOverrideScript,
-    LPCWSTR pszResourceName,
+    WORD wResourceId,
     BOOL bTolerateMissingJson,
     BOOL bAppendAllowEmpty,
     LPCWSTR pszLogSuffix
@@ -365,6 +370,12 @@ static HRESULT RunConfigScript(
     BOOL bDeleteScript = FALSE;
     HANDLE hTranscript = INVALID_HANDLE_VALUE;
     PROCESS_INFORMATION pi = {};
+    // Declared and zeroed with the other locals, ahead of every goto LExit:
+    // mid-function initializations after an Exit* jump earn C4533 warnings
+    // under the EWDK build (the old qcautil goto-cleanup pattern is fine,
+    // an uncluttered log is better).
+    SECURITY_ATTRIBUTES sa = {};
+    STARTUPINFOW si = {};
     std::wstring wsOutput;
     DWORD dwExitCode = ERROR_SUCCESS;
     BOOL bTimedOut = FALSE;
@@ -401,7 +412,7 @@ static HRESULT RunConfigScript(
     }
     else
     {
-        hr = ExtractResourceToTemp(pszResourceName, &pszScriptPath);
+        hr = ExtractResourceToTemp(wResourceId, &pszScriptPath);
         ExitOnFailure(hr, "failed to extract the built-in configuration script");
         bDeleteScript = TRUE;
     }
@@ -438,14 +449,14 @@ static HRESULT RunConfigScript(
             pszCmdLine, pszLogPath, CONFIG_HOOK_SCRIPT_TIMEOUT_MS / 1000);
     }
 
-    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+    sa.bInheritHandle = TRUE;
     hTranscript = CreateFileW(pszLogPath, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hTranscript == INVALID_HANDLE_VALUE)
     {
         ExitOnWin32Error(GetLastError(), hr, "failed to create the transcript file");
     }
 
-    STARTUPINFOW si = {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = hTranscript;
@@ -590,7 +601,7 @@ UINT __stdcall ConfigHookCapture(
     // NIC-less machine (a tools-only install) is a clean empty capture,
     // never a failed one.  The capture writes the file, so a missing
     // backup is NOT tolerated on this side.
-    hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_EXPORT_RESOURCE,
+    hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_EXPORT_RESOURCE_ID,
         FALSE,
         (pszOverride == NULL || *pszOverride == L'\0'),
         L".capture.log");
@@ -639,7 +650,7 @@ UINT __stdcall ConfigHookRestore(
     hr = SplitConfigHookData(pszCustomActionData, &pszJsonPath, &pszOverride);
     ExitOnFailure(hr, "failed to parse the custom action data");
 
-    hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_RESTORE_RESOURCE,
+    hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_RESTORE_RESOURCE_ID,
         TRUE,
         FALSE,
         L".restore.log");
@@ -699,7 +710,7 @@ UINT __stdcall ConfigHookRollbackRestore(
     hr = SplitConfigHookData(pszCustomActionData, &pszJsonPath, &pszOverride);
     ExitOnFailure(hr, "failed to parse the custom action data");
 
-    hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_RESTORE_RESOURCE,
+    hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_RESTORE_RESOURCE_ID,
         TRUE,
         FALSE,
         L".restore.log");
