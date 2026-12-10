@@ -117,7 +117,11 @@ class DevDriver : public DevProps
 public:
     DevDriver(const PCWSTR inf_name);
     bool Install();
-    bool UnInstall();
+    // bKeepDevices: the removal is performed by RemoveExistingProducts on
+    // behalf of a major upgrade - keep the devices (and the driver store
+    // package) so the new product re-binds them in place. See the
+    // implementation for the rationale.
+    bool UnInstall(bool bKeepDevices);
     ~DevDriver() {};
     bool IsRebootNeeded(void) { return m_bRebootNeeded; }
     static bool ScanForHardwareChanges(void);

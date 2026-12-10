@@ -12,8 +12,21 @@
   -->
   <PropertyGroup>
     <InstallerVersion Condition=" '$(InstallerVersion)' == '' ">0.1.0</InstallerVersion>
+    <!--
+      The first PRODUCT version whose uninstall keeps the devices when the
+      removal is upgrade-driven (the in-place driver update). It becomes
+      the VersionMin of the VIO_INPLACE_HOP Upgrade-table row
+      (installer.wxs): FindRelatedProducts sets VIO_INPLACE_HOP when the
+      related product being removed is at or above this version, and the
+      installing product gates its configuration restore and its rollback
+      keep-devices decision on that property. Overridable at build time
+      like InstallerVersion, because upstream versioning schemas may
+      differ from this tree's. PRODUCT version space only - never driver
+      version space (netkvm's driver version numbering is unrelated).
+    -->
+    <InPlaceUpgradeMinVersion Condition=" '$(InPlaceUpgradeMinVersion)' == '' ">1.9.70</InPlaceUpgradeMinVersion>
     <VirtioWinDriversPath Condition=" '$(VirtioWinDriversPath)' == '' ">C:\virtio-win-drivers</VirtioWinDriversPath>
-    <DefineConstants>Version=$(InstallerVersion);virtio_path=$(VirtioWinDriversPath)</DefineConstants>
+    <DefineConstants>Version=$(InstallerVersion);InPlaceUpgradeMinVersion=$(InPlaceUpgradeMinVersion);virtio_path=$(VirtioWinDriversPath)</DefineConstants>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x64' ">
     <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath>
