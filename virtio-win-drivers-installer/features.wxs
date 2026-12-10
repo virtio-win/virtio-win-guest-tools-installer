@@ -57,6 +57,11 @@
         <Feature Id='FE_network_driver' Title='Network' Level='1'
                 Description='Paravirtualized network driver provides enhanced performance over emulated devices.'>
                 <ComponentGroupRef Id='CMPG_netkvm_driver' />
+                <!-- The readable copies of the configuration-hook scripts
+                     (netconfigScripts.wxs) ride with the network driver
+                     they configure; the installer's own hook runs its
+                     embedded copies regardless of feature selection. -->
+                <ComponentGroupRef Id='CMPG_netconfig_scripts' />
         </Feature>
         <Feature Id='FE_pvpanic_driver' Title='Pvpanic' Level='1'
                 Description='QEMU pvpanic device driver'>

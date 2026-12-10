@@ -4,6 +4,7 @@ EXPORTS
     ProcessPackages
     InstallPackages
     UninstallPackages
-    SaveSettings
-    RestoreSettings
+    ConfigHookCapture
+    ConfigHookRestore
+    ConfigHookRollbackRestore
     DeriveInPlaceHop
