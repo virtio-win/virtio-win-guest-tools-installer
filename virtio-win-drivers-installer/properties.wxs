@@ -144,10 +144,12 @@
              script. Empty (the default) selects the script embedded in
              the CA DLL. When set, the replacement must honor the same
              contract as the built-in pair: the named -Path parameter
-             (the canonical backup file) and exit code 0 on success. Set
-             either on the msiexec command line; Secure so the values
-             survive the UI-sequence to execute-sequence handoff (empty
-             properties stay empty, the built-in scripts run). -->
+             (the canonical backup file), exit code 0 on success, and a
+             .ps1 file name - it is launched with powershell.exe -File,
+             which refuses any other extension. Set either on the msiexec
+             command line; Secure so the values survive the
+             UI-sequence to execute-sequence handoff (empty properties
+             stay empty, the built-in scripts run). -->
         <Property Id="VIO_CONFIG_HOOK_EXPORT" Secure="yes" />
         <Property Id="VIO_CONFIG_HOOK_RESTORE" Secure="yes" />
         <!-- The runtime escape hatch: any non-empty value silences both
