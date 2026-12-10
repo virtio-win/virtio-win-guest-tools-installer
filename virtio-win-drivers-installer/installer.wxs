@@ -20,9 +20,48 @@
             <PropertyRef Id="Set_CurrentBuildNumber" />
             <PropertyRef Id="Set_Old_WGT_props" />
             <PropertyRef Id="DriverInstallActions" />
-            <MajorUpgrade 
+            <!-- AllowSameVersionUpgrades must stay unset while the
+                 VIO_INPLACE_HOP row below bounds its Maximum exclusively
+                 at $(var.Version): enabling same-version removal here
+                 would let RemoveExistingProducts remove a related product
+                 at exactly this build's version while that row misses it
+                 (the restore would mis-fire and a rolled-back upgrade
+                 would delete the devices). Enabling it requires
+                 IncludeMaximum="yes" on that row as well. -->
+            <MajorUpgrade
                   DowngradeErrorMessage="A newer version of [ProductName] is already installed."
                   Schedule="afterInstallInitialize" />
+            <!-- VIO_INPLACE_HOP is set by FindRelatedProducts when the
+                 related product being removed is itself in-place-capable:
+                 its uninstall keeps the devices and skips the
+                 configuration save, so the installing product must not
+                 run its configuration restore (installSequence.wxs) and
+                 must keep the devices if this install rolls back
+                 (ProcessPackages in src/DrvInst/DrvInstCA/CustomAction.cpp).
+                 The lower bound is the first product version with that
+                 behavior, a build-time parameter (InPlaceUpgradeMinVersion
+                 in the .wixproj) because upstream versioning schemas may
+                 differ from this tree's - PRODUCT version space, never
+                 driver version space. The upper bound is this build's
+                 version: a major upgrade only removes strictly older
+                 related products (downgrades are blocked above and
+                 same-version swaps are not detected as upgrades), so
+                 [threshold, this version) is exactly the in-place-capable
+                 removable set. OnlyDetect keeps this row from ever
+                 scheduling a removal - MajorUpgrade above drives the
+                 upgrade - and the bounded Maximum keeps the row's
+                 (VersionMin, VersionMax) key distinct from the
+                 WiX-generated downgrade-detection row (VersionMin = this
+                 version, no maximum) in the one build whose version
+                 equals the threshold. -->
+            <Upgrade Id="$(var.UpgradeCode)">
+                <UpgradeVersion Property="VIO_INPLACE_HOP"
+                                Minimum="$(var.InPlaceUpgradeMinVersion)"
+                                Maximum="$(var.Version)"
+                                IncludeMinimum="yes"
+                                IncludeMaximum="no"
+                                OnlyDetect="yes" />
+            </Upgrade>
             <ui:WixUI Id="WixUI_FeatureTree" />
             <WixVariable Id="WixUIBannerBmp" Value="graphics/horizontal_banner.bmp" />
             <WixVariable Id="WixUIDialogBmp" Value="graphics/background.bmp" />

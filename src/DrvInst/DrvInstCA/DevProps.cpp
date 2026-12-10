@@ -750,8 +750,52 @@ DevDriver::DevDriver(const PCWSTR inf_name) : DevProps(inf_name), m_bRebootNeede
     FindFunctions();
 }
 
-bool DevDriver::UnInstall()
+bool DevDriver::UnInstall(bool bKeepDevices)
 {
+    if (bKeepDevices)
+    {
+        // This uninstall runs in the OLD product's session while Windows
+        // Installer executes RemoveExistingProducts on behalf of a major
+        // upgrade. The deferred CA cannot read UPGRADINGPRODUCTCODE itself,
+        // so the immediate ProcessPackages captured it into the
+        // CustomActionData flags that led here.
+        //
+        // Keep the devices: the new product's Install() re-binds the present
+        // devices in place via UpdateDriverForPlugAndPlayDevices with
+        // INSTALLFLAG_FORCE, which preserves the connection GUID and every
+        // per-connection setting attached to it - the connection name, the
+        // binding enable/disable state, the static routes, the manual IPv6
+        // addresses and the DNS-registration flag (verified empirically on
+        // Server 2025 and Server 2016). Calling RemoveDevices() here would
+        // delete the devnodes and orphan the NetCfg connections, forcing
+        // the save/restore machinery to re-apply
+        // - with known residual gaps - state that this upgrade never needed
+        // to lose.
+        //
+        // Keep the driver store package as well: the devices keep running
+        // from the driver store copy of this INF across the upgrade window,
+        // and the new product's Install() stages its own package and
+        // force-binds it on top. UnInstallOEMInf() here would delete a
+        // package the devices may still be loading from - at best redundant
+        // (the new install stages its own copy) and at worst a delayed
+        // delete that asks for a reboot mid-upgrade.
+        //
+        // The rollback twins thread the same decision: when the related
+        // product being removed is itself in-place-capable
+        // (VIO_INPLACE_HOP), ProcessPackages also ORs this bit into the
+        // install CustomActionData, so RollbackInstall - which runs
+        // UninstallPackages on a rolled-back install - keeps the devices
+        // here as well, and the old product's RollbackUninstall re-binds
+        // the old driver over the still-present devnodes (its
+        // InstallPackages entry ignores the bit and always re-installs,
+        // which is the correct rollback of an uninstall). A failed
+        // upgrade therefore flips the driver back instead of removing
+        // the devices mid-failure.
+        LogReport(S_OK, L"%ws upgrade-driven removal: keeping the devices "
+                 L"and the driver store package for %ws",
+                 WFUNCTION, GetFullPath());
+        return true;
+    }
     RemoveDevices();
     UnInstallOEMInf();
     return true;

@@ -76,6 +76,13 @@
         <Binary Id="ConfManagementDll" SourceFile="../Libraries/x86/DrvInstCA.dll" />
 <?endif ?>
         <Property Id="VIOCONFFILENAME" Value="viocfg.cfg" />
+        <!-- Set by FindRelatedProducts from the version-ranged
+             Upgrade-table row (installer.wxs) when the related product
+             being removed is itself in-place-capable; read by the
+             sequence conditions of the restore pair below and by the
+             immediate ProcessPackages. Secure so the value survives the
+             UI-sequence to execute-sequence handoff. -->
+        <Property Id="VIO_INPLACE_HOP" Secure="yes" />
         <CustomAction
             Id="CA_RestoreVIOConfig"
             BinaryRef="ConfManagementDll"

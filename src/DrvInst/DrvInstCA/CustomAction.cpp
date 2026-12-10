@@ -40,7 +40,7 @@ const UINT COST_DRIVER_EXCEPTION = 200000;
 static HRESULT Save(const PCWSTR filename);
 static HRESULT Restore(const PCWSTR filename);
 static HRESULT Install(const PCWSTR filename, bool* bReboorNeeded);
-static HRESULT Uninstall(const PCWSTR filename, bool* bReboorNeeded);
+static HRESULT Uninstall(const PCWSTR filename, bool* bReboorNeeded, bool bKeepDevices);
 
 UINT __stdcall SaveSettings(
     MSIHANDLE hInstall
@@ -108,10 +108,14 @@ UINT __stdcall ProcessPackages(
     LPWSTR pwzFileName = NULL;
     LPWSTR pwzDirectory = NULL;
     LPWSTR pwzShortcutPath = NULL;
+    LPWSTR pwzUpgradingProductCode = NULL;
+    LPWSTR pwzVioInPlaceHop = NULL;
     int iFlags = 0;
     int iSequence = 0;
     int cInstallDrivers = 0;
     int cUnInstallDrivers = 0;
+    bool bKeepDevices = false;
+    bool bInPlaceHop = false;
     INSTALLSTATE isInstalled;
     INSTALLSTATE isAction;
 
@@ -125,6 +129,50 @@ UINT __stdcall ProcessPackages(
         WcaLog(LOGMSG_STANDARD, "DriverInstallTable table doesn't exist, so there are no Driver exceptions to configure.");
         ExitFunction();
     }
+
+    // Windows Installer sets UPGRADINGPRODUCTCODE in this product's
+    // uninstall session when the removal is performed by
+    // RemoveExistingProducts on behalf of a major upgrade; the property is
+    // absent on a true uninstall (Add/Remove Programs, msiexec /x). During
+    // an upgrade this session is the OLD product's - the new session's
+    // WIX_UPGRADE_DETECTED is not visible here - and the deferred
+    // UninstallDriverPackages cannot read session properties at execution
+    // time, so the upgrade-vs-true-uninstall decision has to be captured
+    // now, into the CustomActionData the deferred CA will consume. This is
+    // a plain session property: on a successful read an empty value means
+    // "not being upgraded" (exactly how a WiX condition evaluates it), but
+    // a FAILED read is not an empty one - with the decision unreadable this
+    // must-succeed action refuses to choose between destroying and keeping
+    // the devices instead of guessing.
+    hr = WcaGetProperty(L"UPGRADINGPRODUCTCODE", &pwzUpgradingProductCode);
+    ExitOnFailure(hr, "failed to read the UPGRADINGPRODUCTCODE property");
+    bKeepDevices = (pwzUpgradingProductCode && *pwzUpgradingProductCode != L'\0');
+    WcaLog(LOGMSG_STANDARD, "UPGRADINGPRODUCTCODE = '%ws'.", pwzUpgradingProductCode);
+    WcaLog(LOGMSG_STANDARD, "Keep devices on uninstall = '%ws'.", bKeepDevices ? L"yes" : L"no");
+
+    // VIO_INPLACE_HOP is set by FindRelatedProducts in THIS session,
+    // from the version-ranged Upgrade-table row authored in
+    // installer.wxs, when the related product being removed is itself
+    // in-place-capable: its uninstall keeps the devices, so if THIS
+    // install rolls back, the rollback must keep them as well instead
+    // of deleting the devnodes mid-failure (the old product's
+    // RollbackUninstall then re-binds the old driver over the
+    // still-present devices). The decision has to be captured here,
+    // into the install CustomActionData that the deferred actions and
+    // their rollback twins consume - a deferred or rollback CA cannot
+    // read session properties at execution time. During
+    // RemoveExistingProducts this session is the OLD product's, where
+    // FindRelatedProducts is skipped and the property stays empty -
+    // harmless, because the old session only builds uninstall data,
+    // which this property never gates. As above, a failed read is not
+    // an empty one: with the decision unreadable this must-succeed
+    // action refuses to arm a rollback path that could destroy exactly
+    // the devices it exists to protect.
+    hr = WcaGetProperty(L"VIO_INPLACE_HOP", &pwzVioInPlaceHop);
+    ExitOnFailure(hr, "failed to read the VIO_INPLACE_HOP property");
+    bInPlaceHop = (pwzVioInPlaceHop && *pwzVioInPlaceHop != L'\0');
+    WcaLog(LOGMSG_STANDARD, "VIO_INPLACE_HOP = '%ws'.", pwzVioInPlaceHop);
+    WcaLog(LOGMSG_STANDARD, "Keep devices on install rollback = '%ws'.", bInPlaceHop ? L"yes" : L"no");
 
     hr = WcaOpenExecuteView(vcsInstallDriverQuery, &hView);
     ExitOnFailure(hr, "failed to open view on DriverInstallTable table");
@@ -168,7 +216,26 @@ UINT __stdcall ProcessPackages(
             ExitOnFailure(hr, "failed to write shortcut path to custom install action data");
 
 
-            hr = WcaWriteIntegerToCaData(iFlags, &pwzInstallCustomActionData);
+            // The install data carries KEEP_DEVICES_ON_UPGRADE only for
+            // the rollback twin: RollbackInstall runs UninstallPackages
+            // with this data when the install rolls back, and an upgrade
+            // from an in-place-capable product must not delete the
+            // devices mid-failure - the old product's RollbackUninstall
+            // re-binds the old driver over the still-present devnodes,
+            // leaving the machine on the old version with every
+            // per-connection setting intact. InstallDriverPackages shares
+            // this data but ignores the bit: the install path re-binds
+            // present devices in place, and there is nothing to keep.
+            // Fresh installs and upgrades from old, device-churning
+            // products keep today's rollback behavior (VIO_INPLACE_HOP
+            // empty, the bit clear).
+            int iInstallFlags = iFlags;
+            if (bInPlaceHop)
+            {
+                iInstallFlags |= KEEP_DEVICES_ON_UPGRADE;
+            }
+
+            hr = WcaWriteIntegerToCaData(iInstallFlags, &pwzInstallCustomActionData);
             ExitOnFailure(hr, "failed to write flags to custom install action data.");
 
             ++cInstallDrivers;
@@ -185,7 +252,17 @@ UINT __stdcall ProcessPackages(
             hr = WcaWriteStringToCaData(pwzShortcutPath, &pwzUnInstallCustomActionData);
             ExitOnFailure(hr, "failed to write shortcut path to custom uninstall action data");
 
-            hr = WcaWriteIntegerToCaData(iFlags, &pwzUnInstallCustomActionData);
+            // An upgrade-driven removal keeps the devices and the driver
+            // store package (DevDriver::UnInstall); the decision rides the
+            // same per-package flags as REBOOT_AFTER_UNINSTALL. Clear on a
+            // true uninstall, so today's removal behavior is unchanged.
+            int iUninstallFlags = iFlags;
+            if (bKeepDevices)
+            {
+                iUninstallFlags |= KEEP_DEVICES_ON_UPGRADE;
+            }
+
+            hr = WcaWriteIntegerToCaData(iUninstallFlags, &pwzUnInstallCustomActionData);
             ExitOnFailure(hr, "failed to write flags to custom uninstall action data.");
 
             ++cUnInstallDrivers;
@@ -221,6 +298,8 @@ LExit:
     ReleaseStr(pwzFileName);
     ReleaseStr(pwzDirectory);
     ReleaseStr(pwzShortcutPath);
+    ReleaseStr(pwzUpgradingProductCode);
+    ReleaseStr(pwzVioInPlaceHop);
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
     return WcaFinalize(er);
 }
@@ -314,14 +393,29 @@ UINT __stdcall UninstallPackages(
         hr = WcaReadIntegerFromCaData(&pwz, &iFlags);
         ExitOnFailure(hr, "Failed to read package flags from install custom action data");
 
-        hr = Uninstall(pwzData, &bRebootNeeded);
+        // KEEP_DEVICES_ON_UPGRADE is set by ProcessPackages for an
+        // upgrade-driven removal (the uninstall data, from
+        // UPGRADINGPRODUCTCODE) and, when the removed product is itself
+        // in-place-capable, in the install data that RollbackInstall
+        // consumes on a rolled-back install (from VIO_INPLACE_HOP); it
+        // is clear on a true uninstall, on a rolled-back fresh install
+        // and on a rolled-back upgrade from an old, churning product.
+        bool bKeepDevices = (iFlags & KEEP_DEVICES_ON_UPGRADE) != 0;
+        WcaLog(LOGMSG_STANDARD, "Uninstall of '%ws' flag %d.", pwzData, iFlags);
+
+        hr = Uninstall(pwzData, &bRebootNeeded, bKeepDevices);
         if (FAILED(hr))
         {
             WcaLog(LOGMSG_STANDARD, "failed to execute Uninstall command (with error 0x%x): %ws, continuing anyway", hr, pwzData);
             hr = S_OK;
         }
-        if (iFlags & REBOOT_AFTER_UNINSTALL)
+        if ((iFlags & REBOOT_AFTER_UNINSTALL) && !bKeepDevices)
         {
+            // REBOOT_AFTER_UNINSTALL is authored for the in-use storage and
+            // RNG drivers whose removal needs a reboot to complete; an
+            // upgrade-driven removal removes nothing, so the bit's
+            // rationale vanishes and honoring it would ask for a reboot -
+            // and misattribute a later one - for work that was skipped.
             bRebootNeeded = true;
         }
     }
@@ -444,14 +538,14 @@ HRESULT Install(const PCWSTR filename, bool* bReboorNeeded)
     return E_OUTOFMEMORY;
 }
 
-HRESULT Uninstall(const PCWSTR filename, bool* bReboorNeeded)
+HRESULT Uninstall(const PCWSTR filename, bool* bReboorNeeded, bool bKeepDevices)
 {
     DevDriver* dp = new DevDriver(filename);
     if (dp)
     {
         if (dp->Init(false))
         {
-            dp->UnInstall();
+            dp->UnInstall(bKeepDevices);
             if (bReboorNeeded != NULL)
             {
                 *bReboorNeeded = dp->IsRebootNeeded();
