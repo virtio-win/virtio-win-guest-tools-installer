@@ -497,8 +497,8 @@ def test_config_hook_sequence(get_msis):
             "%s: the rollback twin condition changed: %s" % (msi.get_arch(), rollback[0])
         )
         assert int(rollback[1]) > int(seq.get_row("RemoveFiles")[1]), (
-            "%s: the rollback twin must run after RemoveFiles (early in "
-            "the rollback playback)" % msi.get_arch()
+            "%s: the rollback twin must run after RemoveFiles (the "
+            "legacy restore pair's twin slot)" % msi.get_arch()
         )
         assert int(seq.get_row("CA_SetVioConfigHookArms")[1]) < int(restore[1]), (
             "%s: the arm row must precede the restore it arms" % msi.get_arch()
