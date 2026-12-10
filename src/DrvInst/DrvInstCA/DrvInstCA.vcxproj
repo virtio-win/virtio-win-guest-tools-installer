@@ -287,6 +287,7 @@
     <None Include="CustomAction.def" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="ConfigHookResourceIds.h" />
     <ClInclude Include="DevProps.h" />
     <ClInclude Include="stdafx.h" />
   </ItemGroup>
