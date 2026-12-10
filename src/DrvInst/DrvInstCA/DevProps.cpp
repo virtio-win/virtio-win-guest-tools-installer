@@ -803,7 +803,8 @@ bool DevDriver::UnInstall(bool bKeepDevices)
 
 bool DevDriver::Install()
 {
-    DWORD Err = UpdateDriver();
+    bool bAnyUpdatedInPlace = false;
+    DWORD Err = UpdateDriver(bAnyUpdatedInPlace);
 
     if (Err == ERROR_NO_SUCH_DEVINST)
     {
@@ -822,6 +823,25 @@ bool DevDriver::Install()
         FindStrongName();
         SetComponentRegKey();
         return true;
+    }
+
+    if (bAnyUpdatedInPlace)
+    {
+        // Failed verdict, but not a failed pass: at least one model was
+        // re-bound to this INF, so the driver store holds the package
+        // and the updated model's devices are running it. Record the
+        // package names through the same bookkeeping the success path
+        // uses (minus the reinstall marking of non-present devices,
+        // which stays tied to the success verdict): the component key
+        // is the only record tying the store package to this
+        // component, and a package-locating consumer that runs without
+        // the INF file on disk (DevProps::Init(false) falls back to
+        // GetComponentRegKey exactly then - a relocated or removed
+        // INSTALLERDIR, or a later pass after the files are gone)
+        // would find no entry and leave the partially installed
+        // package unreachable in the driver store.
+        FindStrongName();
+        SetComponentRegKey();
     }
 
     LogReport(HRESULT_FROM_WIN32(Err), L"Install failed err = 0x%x: %ws", Err, GetErrorString(Err));
@@ -1181,32 +1201,141 @@ VOID DevDriver::MarkDevicesAsNeedReinstall(
     }
 }
 
-DWORD DevDriver::UpdateDriver()
+DWORD DevDriver::UpdateDriver(bool& bAnyUpdatedInPlace)
 {
+    bAnyUpdatedInPlace = false;
     const wchar_t* pInf = GetFullPath();
-    DWORD Err = NO_ERROR;
-    if (pInf)
-    {
-        const std::vector<std::wstring> hwids = GetHWIDs();
 
-        if (!hwids.empty())
+    if (!pInf)
+    {
+        return ERROR_NO_SUCH_DEVINST;
+    }
+
+    // UpdateDriverForPlugAndPlayDevices only touches the devices that
+    // match the single HardwareId it is given ("installs updated
+    // drivers for devices that match the hardware ID", newdev.h) - it
+    // does not force the INF's other models onto their devices - so
+    // every model hardware ID gets its own call, and the pass ends
+    // only when all of them ran. Stopping at the first success leaves
+    // a mixed fleet (a transitional DEV_1000 adapter next to a modern
+    // DEV_1041 one) half-updated while the pass reports success. The
+    // rollback rebind (RollbackUninstall -> InstallPackages ->
+    // Install -> here) must flip every model back for the same reason
+    // and runs this same code, so it inherits the same behavior.
+    const std::vector<std::wstring> hwids = GetHWIDs();
+    size_t updated = 0;
+    size_t absent = 0;
+    size_t attempted = 0;
+    DWORD FailErr = NO_ERROR;
+    std::vector<std::wstring> failed;
+
+    for (const auto& hwid : hwids)
+    {
+        if (hwid.empty())
         {
-            for (const auto& hwid : hwids)
-            {
-                if (!hwid.empty())
-                {
-                    if (UpdateDriverForPlugAndPlayDevices(NULL, hwid.data(), pInf, INSTALLFLAG_FORCE, &m_bRebootNeeded))
-                    {
-                        return NO_ERROR;
-                    }
-                    Err = GetLastError();
-                    if (Err != ERROR_NO_SUCH_DEVINST)
-                    {
-                        LogReport(HRESULT_FROM_WIN32(Err), L"UpdateDriverForPlugAndPlayDevices for %ws failed err = 0x%x: %ws", hwid.data(), Err, GetErrorString(Err));
-                    }
-                }
-            }
+            continue;
         }
+        ++attempted;
+
+        // The reboot requirement belongs to the whole pass, not to the
+        // last call: per the newdev.h Remarks, a caller that runs
+        // several updates should "save any TRUE restart status value
+        // received and then prompt for a restart after the final call
+        // has returned". Each call gets a fresh flag that is OR-ed
+        // into m_bRebootNeeded, so a later reboot-free call cannot
+        // clear an earlier requirement.
+        BOOL bRebootRequired = FALSE;
+        BOOL bUpdated = UpdateDriverForPlugAndPlayDevices(NULL,
+            hwid.data(), pInf, INSTALLFLAG_FORCE, &bRebootRequired);
+
+        m_bRebootNeeded |= bRebootRequired;
+
+        if (bUpdated)
+        {
+            // TRUE means "a device was upgraded to the specified
+            // driver".
+            ++updated;
+            bAnyUpdatedInPlace = true;
+            continue;
+        }
+
+        DWORD Err = GetLastError();
+
+        if (Err == ERROR_NO_SUCH_DEVINST)
+        {
+            // ERROR_NO_SUCH_DEVINST: "The value specified for HardwareId
+            // does not match any device on the system. That is, the
+            // device is not plugged in." A model with no present device
+            // is a benign skip, not a failure - and never a reason to
+            // stop: later models may still be present.
+            ++absent;
+            continue;
+        }
+
+        if (Err == NO_ERROR)
+        {
+            // FALSE promised a retrievable error; a FALSE without one
+            // is not a success. Retain it as a failure of an unknown
+            // cause instead of letting it read as NO_ERROR.
+            Err = ERROR_UNIDENTIFIED_ERROR;
+        }
+
+        // Every other error is retained: the model failed to update.
+        // ERROR_NO_SUCH_DEVINST above is the only documented "absent"
+        // outcome, so any other error leaves this model without an
+        // update verdict - its devices, if any, keep the old driver.
+        // The notable documented neighbor, ERROR_NO_MORE_ITEMS, is no
+        // skip either: the documentation ties it to a match that was
+        // "not a better match than the current driver and the caller
+        // did not specify the INSTALLFLAG_FORCE flag", and this pass
+        // always passes INSTALLFLAG_FORCE - if it still appears, a
+        // present device stayed on the old driver. Each failed model
+        // is collected and the loop keeps going, so one model's
+        // failure cannot hide another's outcome.
+        failed.push_back(hwid);
+        if (failed.size() == 1)
+        {
+            FailErr = Err;
+        }
+        LogReport(HRESULT_FROM_WIN32(Err), L"UpdateDriverForPlugAndPlayDevices for %ws failed err = 0x%x: %ws", hwid.data(), Err, GetErrorString(Err));
+    }
+
+    if (!failed.empty())
+    {
+        std::wstring failedIds;
+        for (const auto& failedId : failed)
+        {
+            if (!failedIds.empty())
+            {
+                failedIds += L", ";
+            }
+            failedIds += failedId;
+        }
+        LogReport(HRESULT_FROM_WIN32(FailErr), L"%ws: updated %d model(s) of %ws in place, %d model(s) not present, %d model(s) FAILED to update: %ws (first err = 0x%x: %ws)",
+            WFUNCTION, (int)updated, pInf, (int)absent, (int)failed.size(), failedIds.c_str(), FailErr, GetErrorString(FailErr));
+        return FailErr;
+    }
+
+    if (bAnyUpdatedInPlace)
+    {
+        LogReport(S_OK, L"%ws updated %d model(s) of %ws in place, %d model(s) not present",
+            WFUNCTION, (int)updated, pInf, (int)absent);
+        return NO_ERROR;
+    }
+
+    // Nothing was updated in place: Install() stages the package
+    // instead, for devices that appear later. Distinguish the two
+    // shapes: the count below names the models actually attempted
+    // (empty INF entries are never attempted), and zero attempted
+    // calls means the INF exposed no usable model hardware ID at all,
+    // so even a present device never had a matching call.
+    if (attempted == 0)
+    {
+        LogReport(S_OK, L"%ws: %ws exposes no model hardware ID", WFUNCTION, pInf);
+    }
+    else
+    {
+        LogReport(S_OK, L"%ws: no present device matches any of the %d attempted model(s) of %ws", WFUNCTION, (int)attempted, pInf);
     }
     return ERROR_NO_SUCH_DEVINST;
 }

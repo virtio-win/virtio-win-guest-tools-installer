@@ -128,7 +128,19 @@ public:
 private:
     DWORD InstallOEMInf();
     DWORD UnInstallOEMInf();
-    DWORD UpdateDriver();
+    // One UpdateDriverForPlugAndPlayDevices call per model hardware ID -
+    // the API only touches the devices matching the ID it is given, and
+    // stopping at the first success leaves the other models on the old
+    // driver. bAnyUpdatedInPlace reports whether at least one model was
+    // re-bound in place (the package is then in the driver store even
+    // when the verdict is a retained failure). NO_ERROR: every model
+    // either updated or absent. ERROR_NO_SUCH_DEVINST: no present device
+    // matched any model, or the INF exposed no usable model hardware
+    // ID - the two shapes are logged distinctly; Install() stages the
+    // package instead. Otherwise the first retained error: a present
+    // model failed to update, and every failed model is named in the
+    // MSI log.
+    DWORD UpdateDriver(bool& bAnyUpdatedInPlace);
     HDEVINFO FindNonPresentDevices();
     VOID MarkDevicesAsNeedReinstall(
         _In_ HDEVINFO DeviceInfoSet
