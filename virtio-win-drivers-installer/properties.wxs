@@ -76,12 +76,56 @@
         <Binary Id="ConfManagementDll" SourceFile="../Libraries/x86/DrvInstCA.dll" />
 <?endif ?>
         <Property Id="VIOCONFFILENAME" Value="viocfg.cfg" />
-        <!-- Set by FindRelatedProducts from the version-ranged
-             Upgrade-table row (installer.wxs) when the related product
-             being removed is itself in-place-capable; read by the
-             sequence conditions of the restore pair below and by the
-             immediate ProcessPackages. Secure so the value survives the
-             UI-sequence to execute-sequence handoff. -->
+        <!-- AppSearch resolves this from the in-place capability marker
+             the related product left under HKLM (written by the
+             CMP_netkvm_inplace_capability component under the NetKVM
+             feature, Drivers/NetKVM/netkvm.wxs): the value exists
+             exactly when a capable build installed NetKVM, so its
+             presence means the product being removed kept the devices
+             on an upgrade-driven removal. Type="raw" puts the registry
+             value into the property; only the VALUE'S EXISTENCE is
+             meaningful (the CA below keys on "not empty"), never its
+             content. No Bitness attribute: the marker is written and
+             read by builds of the same platform (an upgrade chain never
+             crosses x64/x86 - each arch is its own UpgradeCode family),
+             so both sides see the same registry view - native, the
+             package default. Unlike wgt_uninstall_path above, which
+             reads a key written by a foreign-arch-era product and must
+             force its view, pinning one here would break exactly the
+             same-arch write/read pairing the marker depends on. -->
+        <Property Id="VIO_INPLACE_CAPABLE" Secure="yes">
+            <RegistrySearch Id="NetInPlaceCapableSearch"
+                Root="HKLM"
+                Key="SOFTWARE\RedHat\Virtio-Win"
+                Name="NetInPlaceCapable"
+                Type="raw" />
+        </Property>
+        <!-- Set, during an upgrade, from the marker search above:
+             VIO_INPLACE_HOP is the one property the rest of the package
+             consumes (the sequence conditions of the restore pair and
+             the rollback twin below, and the immediate ProcessPackages
+             keep-bit decision). It is SET - not merely defaulted - only
+             when BOTH hold: the removed product left the marker
+             (VIO_INPLACE_CAPABLE, AppSearch at sequence 50) and a
+             related product is being removed at all
+             (WIX_UPGRADE_DETECTED, set by FindRelatedProducts from the
+             MajorUpgrade row at sequence 25, before AppSearch). The
+             type-51 assignment runs right after AppSearch
+             (installSequence.wxs) while the old product - and with it
+             the marker - is still fully installed
+             (RemoveExistingProducts removes it much later, at 1501),
+             so the search never races the removal. Type 51 like
+             CA_ScheduleReboot below: Source is the property, Target is
+             the literal Value. -->
+        <CustomAction
+            Id="CA_SetVioInPlaceHop"
+            Property="VIO_INPLACE_HOP"
+            Value="1"
+            Execute="immediate" />
+        <!-- Read by the sequence conditions of the restore pair below
+             and by the immediate ProcessPackages. Secure: both marker
+             properties survive the UI-sequence to execute-sequence
+             handoff if a full-UI install evaluates them early. -->
         <Property Id="VIO_INPLACE_HOP" Secure="yes" />
         <CustomAction
             Id="CA_RestoreVIOConfig"

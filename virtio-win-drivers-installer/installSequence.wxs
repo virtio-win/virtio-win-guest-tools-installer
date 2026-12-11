@@ -9,6 +9,34 @@
         </InstallUISequence>
         <InstallExecuteSequence>
             <AllocateRegistrySpace Condition="NOT Installed" />
+            <!-- The hop classifier, sequenced so that everything it
+                 feeds is settled before it runs and nothing it feeds
+                 runs before it. FindRelatedProducts runs first of all
+                 (sequence 25, the MajorUpgrade-authored position) and
+                 sets WIX_UPGRADE_DETECTED when a related product will
+                 be removed; AppSearch follows (50) and reads the
+                 in-place capability marker from under the NetKVM
+                 feature of the product still fully installed -
+                 RemoveExistingProducts is far later (right after
+                 InstallInitialize at 1500, per this package's
+                 MajorUpgrade Schedule="afterInstallInitialize"), so
+                 the marker cannot have been removed yet. This type-51
+                 property assignment (immediate, runs in the client)
+                 then folds the two answers into VIO_INPLACE_HOP, which
+                 every consumer below reads: the deferred restore pair
+                 and its rollback twin (the sequence conditions here)
+                 and the immediate ProcessPackages keep-bit decision
+                 (driverInstall.wxs, sequenced after InstallFiles).
+                 Authored in the execute sequence only: every consumer
+                 runs there, and AppSearch/FindRelatedProducts re-run
+                 there even after a full-UI pass, so the verdict is
+                 re-derived on the sequence that acts on it. Its
+                 position between AppSearch and RemoveExistingProducts
+                 keeps it out of the deferred-before-REP window whose
+                 misuse raises MSI error 2613 on real upgrades - an
+                 immediate CA there is legal, and this one sits far
+                 from it in any case. -->
+            <Custom Action='CA_SetVioInPlaceHop' After='AppSearch' Condition="VIO_INPLACE_CAPABLE AND WIX_UPGRADE_DETECTED" />
             <!-- The restore runs on fresh installs and on upgrades from
                  OLD, device-churning products - their uninstall saved the
                  live configuration to viocfg.cfg, and re-applying it is
@@ -20,13 +48,18 @@
                  uninstall/reinstall era would otherwise be applied over
                  the live configuration (the restore leaves the file on
                  disk after consuming it). The discriminator is
-                 VIO_INPLACE_HOP, set by FindRelatedProducts in this (new)
-                 session from the version-ranged Upgrade row in
-                 installer.wxs - the first in-place-capable product version
-                 is that row's lower bound, a build-time parameter because
-                 upstream versioning schemas may differ. FindRelatedProducts
-                 runs early in both sequences, so the property is set well
-                 before this condition is evaluated; on a fresh install -
+                 VIO_INPLACE_HOP, set in this (new) session by
+                 CA_SetVioInPlaceHop above when the related product left
+                 the in-place capability marker - the registry value
+                 under the NetKVM feature that exists exactly when a
+                 capable build kept the devices on an upgrade-driven
+                 removal - so the classification describes what the
+                 removed product actually did, and the version-range
+                 bookkeeping is replaced by the marker search. The
+                 classifier runs immediately after AppSearch (this
+                 sequence, before everything else custom here), so the
+                 property is set well before this condition is
+                 evaluated; on a fresh install -
                  including a reinstall after a true uninstall, where the
                  save did run - no related product is found and the restore
                  is kept. -->
