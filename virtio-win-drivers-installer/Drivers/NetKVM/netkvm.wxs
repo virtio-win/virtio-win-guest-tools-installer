@@ -21,35 +21,6 @@
                 Source='$(var.virtio_path)\virtio-win_license.txt'
                 KeyPath='yes'/>
             </Component>
-            <!-- RHEL-317640: the in-place capability marker. Every build
-                 that installs this feature writes an integer
-                 NetInPlaceCapable = 1 to the PRODUCT-FAMILY registry root
-                 (the same HKLM\SOFTWARE\RedHat\Virtio-Win namespace the
-                 component bookkeeping in DevProps.cpp lives under, one
-                 level above its Components subkey) under a version-free,
-                 stream-generic path: the value must mean the same thing
-                 across product generations and upstream/downstream
-                 streams, so it may not embed ProductVersion or any other
-                 per-build token (the component GUID is hash-stable for
-                 the same reason - Guid='*' derives it from this key
-                 path, which never changes). Feature placement is the
-                 semantics: the value exists exactly when a capable build
-                 installed NetKVM, so the next product's marker search
-                 (properties.wxs) tells it whether the related product
-                 being removed kept the devices - a product without the
-                 NetKVM feature leaves no marker and is never classified
-                 as an in-place hop. -->
-            <Component Id="CMP_netkvm_inplace_capability"
-            Guid='*'>
-            <RegistryValue Id="Registry_NetInPlaceCapable"
-                KeyPath="yes"
-                Action="write"
-                Root="HKLM"
-                Key="SOFTWARE\RedHat\Virtio-Win"
-                Name="NetInPlaceCapable"
-                Value="1"
-                Type="integer" />
-            </Component>
         </ComponentGroup>
     </Fragment>
 </Wix>

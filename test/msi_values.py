@@ -187,12 +187,12 @@ def get_expected_RegLocator():
     expected_values_x64 = {
         'ProductNameSearch': [r'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'ProductName'],
         'CurrentBuildNumberSearch': [r'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'CurrentBuildNumber'],
-        'NetInPlaceCapableSearch': [r'SOFTWARE\RedHat\Virtio-Win', 'NetInPlaceCapable', '2'],
+        'InPlaceCapableSearch': [r'SOFTWARE\RedHat\Virtio-Win', 'InPlaceCapable', '2'],
         'wgt_uninstall_path': [r'SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{042CD13C-735D-4140-B146-D3F8263D7E4C}', 'UninstallString']
     }
     expected_values_x86 = {
         'ProductNameSearch':[r'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'ProductName'],
-        'NetInPlaceCapableSearch': [r'SOFTWARE\RedHat\Virtio-Win', 'NetInPlaceCapable', '2'],
+        'InPlaceCapableSearch': [r'SOFTWARE\RedHat\Virtio-Win', 'InPlaceCapable', '2'],
         'wgt_uninstall_path':[r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{042CD13C-735D-4140-B146-D3F8263D7E4C}', 'UninstallString'],
     }
     return (
@@ -215,28 +215,34 @@ def get_expected_capability_marker_registry():
     value's existence, but a wrong type would change what Type="raw"
     resolves. Do not embed ProductVersion or any per-stream token in the
     key - both must stay identical in every build that writes it.
+    The component name pins the always-installed placement: the
+    CMPG_core_product component (features.wxs), NOT a NetKVM feature
+    component - capability is a product-level declaration.
     """
-    marker_row = ['SOFTWARE\\RedHat\\Virtio-Win', 'NetInPlaceCapable', '#1',
-                  'CMP_netkvm_inplace_capability', '2']
+    marker_row = ['SOFTWARE\\RedHat\\Virtio-Win', 'InPlaceCapable', '#1',
+                  'CMP_inplace_capability', '2']
     return (
         ("Registry", "Root", "Key", "Name", "Value", "Component_"),
         {
-            'x86': {'Registry_NetInPlaceCapable': marker_row},
-            'x64': {'Registry_NetInPlaceCapable': marker_row}
+            'x86': {'Registry_InPlaceCapable': marker_row},
+            'x64': {'Registry_InPlaceCapable': marker_row}
         }
     )
 
 
 def get_expected_inplace_hop_custom_action():
     """
-    The type-51 that folds the marker search result into the hop verdict
-    (CA_SetVioInPlaceHop in properties.wxs): Source is the property being
-    set, Target is the literal value, exactly like CA_ScheduleReboot. The
-    condition itself lives in the InstallExecuteSequence table and is
-    pinned by test_inplace_hop_sequence_row.
+    The immediate DLL action that derives the hop verdict from the
+    marker search AND the related products' feature states
+    (CA_DeriveInPlaceHop in properties.wxs, entry point
+    DeriveInPlaceHop in CustomAction.cpp): Type 1 (in-script DLL
+    call), Source the ConfManagementDll binary, Target the export
+    name. The condition itself lives in the InstallExecuteSequence
+    table and is pinned by test_inplace_hop_sequence_row; the death
+    of the type-51 assignment is pinned by the same test.py test.
     """
-    expected_values_x64 = {'CA_SetVioInPlaceHop': ['51', 'VIO_INPLACE_HOP', '1']}
-    expected_values_x86 = {'CA_SetVioInPlaceHop': ['51', 'VIO_INPLACE_HOP', '1']}
+    expected_values_x64 = {'CA_DeriveInPlaceHop': ['1', 'ConfManagementDll', 'DeriveInPlaceHop']}
+    expected_values_x86 = {'CA_DeriveInPlaceHop': ['1', 'ConfManagementDll', 'DeriveInPlaceHop']}
     return (
         ("Action", "Type", "Source", "Target"),
         {

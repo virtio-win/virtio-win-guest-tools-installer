@@ -44,9 +44,10 @@ const int REBOOT_AFTER_UNINSTALL = 2;
 // can read it (a deferred CA sees nothing but CustomActionData). It is also
 // OR'd into the *install* CustomActionData flags when the related product
 // being removed is itself in-place-capable (VIO_INPLACE_HOP, set by the
-// immediate CA_SetVioInPlaceHop custom action when AppSearch found the
-// NetInPlaceCapable registry marker the related product left under its
-// NetKVM feature): that data
+// immediate DeriveInPlaceHop custom action when AppSearch found the
+// InPlaceCapable registry marker the related product left and
+// MsiQueryFeatureState proved that product installed its
+// FE_network_driver feature): that data
 // is shared by InstallDriverPackages and its rollback twin RollbackInstall,
 // and the latter must keep the devices when a rolled-back upgrade would
 // otherwise delete them mid-failure. The bit is never authored in the

@@ -94,6 +94,173 @@ LExit:
     return WcaFinalize(er);
 }
 
+/* RHEL-317640: derive the in-place hop verdict for THIS install.
+ *
+ * Sequenced right after AppSearch (installSequence.wxs), long before
+ * RemoveExistingProducts: at this point FindRelatedProducts has set
+ * WIX_UPGRADE_DETECTED to the semicolon-delimited list of ProductCodes
+ * slated for removal (Windows Installer caps the list at 32 codes),
+ * AppSearch has resolved the InPlaceCapable capability marker the
+ * related product left behind into VIO_INPLACE_CAPABLE, and every
+ * related product is still fully installed - so its feature states
+ * are still queryable.
+ *
+ * The verdict needs all three inputs:
+ *   - the marker proves the product being removed KNOWS how to keep
+ *     the devices (capability is a product-level property: the marker
+ *     component rides the always-installed root feature, so it was
+ *     written whatever feature selection built that product);
+ *   - WIX_UPGRADE_DETECTED proves a removal is happening at all;
+ *   - MsiQueryFeatureState(ProductCode, "FE_network_driver") proving
+ *     LOCAL or SOURCE for at least one related product establishes
+ *     that the removed product actually INSTALLED the network stack -
+ *     the half the old feature-scoped marker used to answer. Only
+ *     such a product ever managed the netkvm devices on the way out,
+ *     so only such a product's removal may be classified as a hop.
+ *
+ * Fail-closed by design: any input that cannot be PROVEN - an
+ * unreadable property, an MsiQueryFeatureState error (UNKNOWN/
+ * INVALIDARG), or simply no related product with the feature
+ * installed - leaves VIO_INPLACE_HOP unset, which every consumer
+ * evaluates as the field verdict. That is deliberately NOT fatal:
+ * unlike ProcessPackages below, whose unreadable inputs force a
+ * choice between destroying and keeping devices (it must refuse to
+ * guess), this action HAS a safe default - "field" is the long-
+ * standing classification of every product to date, gate for gate,
+ * and the worst case of an unproven verdict is the restore running
+ * as it always did. Every degraded branch below logs which input was
+ * missing and why, so an unproven verdict is diagnosable from the
+ * upgrade log. The custom action still returns success in those
+ * branches: a classification that fails to prove itself must not
+ * abort an upgrade that would otherwise classify as a field hop.
+ *
+ * A feature that reports ADVERTISED or ABSENT is a legitimate
+ * answer, not an error: the related product is installed but did not
+ * install that feature locally, so it did not manage the network
+ * stack and cannot be a hop. Only UNKNOWN (the product is not
+ * installed - impossible while FindRelatedProducts just found it,
+ * but treated as an error anyway) and INVALIDARG count as failed
+ * queries.
+ */
+UINT __stdcall DeriveInPlaceHop(
+    MSIHANDLE hInstall
+)
+{
+    HRESULT hr = S_OK;
+    UINT er = ERROR_SUCCESS;
+    LPWSTR pwzVioInPlaceCapable = NULL;
+    LPWSTR pwzUpgradeDetected = NULL;
+    bool bNetworkFeatureInstalled = false;
+    bool bQueryFailed = false;
+
+    hr = WcaInitialize(hInstall, "DeriveInPlaceHop");
+    ExitOnFailure(hr, "Failed to initialize");
+
+    WcaLog(LOGMSG_STANDARD, "DeriveInPlaceHop Initialized.");
+
+    // Best-effort reads, per the fail-closed contract above: an
+    // unreadable property means "cannot prove", never an install
+    // failure.
+    hr = WcaGetProperty(L"VIO_INPLACE_CAPABLE", &pwzVioInPlaceCapable);
+    if (FAILED(hr))
+    {
+        // Record the error code, then swallow the failure deliberately:
+        // an unreadable property means "cannot prove", and the fail-closed
+        // contract turns that into the field verdict, never an install
+        // failure (WcaInitialize is the one failure that stays fatal -
+        // see the LExit epilogue).
+        WcaLog(LOGMSG_STANDARD, "Failed to read the VIO_INPLACE_CAPABLE property (0x%x) - cannot prove an in-place hop.", hr);
+        hr = S_OK;
+        goto LExit;
+    }
+    hr = WcaGetProperty(L"WIX_UPGRADE_DETECTED", &pwzUpgradeDetected);
+    if (FAILED(hr))
+    {
+        WcaLog(LOGMSG_STANDARD, "Failed to read the WIX_UPGRADE_DETECTED property (0x%x) - cannot prove an in-place hop.", hr);
+        hr = S_OK;
+        goto LExit;
+    }
+
+    if (pwzVioInPlaceCapable == NULL || *pwzVioInPlaceCapable == L'\0')
+    {
+        WcaLog(LOGMSG_STANDARD, "The removed product left no in-place capability marker - not an in-place hop.");
+        goto LExit;
+    }
+    if (pwzUpgradeDetected == NULL || *pwzUpgradeDetected == L'\0')
+    {
+        WcaLog(LOGMSG_STANDARD, "No related product is being removed - nothing to derive.");
+        goto LExit;
+    }
+
+    // WIX_UPGRADE_DETECTED is a semicolon-delimited list of ProductCode
+    // GUIDs (FindRelatedProducts caps it at 32 entries; FindRelated-
+    // Products composed it, so there is no whitespace to trim). The
+    // buffer is owned and writable, so each GUID is isolated in place
+    // by replacing its ';' separator with a null terminator, then
+    // restored; the loop then continues after the separator.
+    for (wchar_t* pwzProduct = pwzUpgradeDetected; *pwzProduct != L'\0'; )
+    {
+        wchar_t* pwzSeparator = pwzProduct;
+        while (*pwzSeparator != L'\0' && *pwzSeparator != L';')
+        {
+            ++pwzSeparator;
+        }
+        wchar_t wchSaved = *pwzSeparator;
+        *pwzSeparator = L'\0';
+
+        INSTALLSTATE FeatureState = ::MsiQueryFeatureStateW(pwzProduct, L"FE_network_driver");
+        WcaLog(LOGMSG_STANDARD, "MsiQueryFeatureState('%ws', 'FE_network_driver') = %d.", pwzProduct, static_cast<int>(FeatureState));
+
+        if (FeatureState == INSTALLSTATE_LOCAL || FeatureState == INSTALLSTATE_SOURCE)
+        {
+            bNetworkFeatureInstalled = true;
+        }
+        else if (FeatureState == INSTALLSTATE_UNKNOWN || FeatureState == INSTALLSTATE_INVALIDARG)
+        {
+            bQueryFailed = true;
+        }
+        *pwzSeparator = wchSaved;
+        pwzProduct = (wchSaved == L'\0') ? pwzSeparator : pwzSeparator + 1;
+    }
+
+    if (bQueryFailed)
+    {
+        WcaLog(LOGMSG_STANDARD, "A feature-state query failed - cannot prove the removed product installed the network driver feature - not an in-place hop.");
+        goto LExit;
+    }
+    if (!bNetworkFeatureInstalled)
+    {
+        WcaLog(LOGMSG_STANDARD, "No related product installed the network driver feature - not an in-place hop.");
+        goto LExit;
+    }
+
+    // Every input proven: fold them into the hop verdict, the one
+    // property the sequence conditions and ProcessPackages read.
+    hr = WcaSetProperty(L"VIO_INPLACE_HOP", L"1");
+    if (FAILED(hr))
+    {
+        // The verdict could not be recorded - the property stays unset,
+        // which evaluates as the field verdict downstream.
+        WcaLog(LOGMSG_STANDARD, "Failed to set the VIO_INPLACE_HOP property (0x%x) - leaving it unset (field classification).", hr);
+        hr = S_OK;
+        goto LExit;
+    }
+    WcaLog(LOGMSG_STANDARD, "The removed product is in-place-capable and installed the network driver feature - classifying as an in-place hop (VIO_INPLACE_HOP = 1).");
+
+LExit:
+    // hr is deliberately NOT reset here: the only path arriving with a
+    // failed hr is a failed WcaInitialize (via ExitOnFailure), which
+    // aborts this action exactly like every other CA in this file -
+    // there is no session to log through and no safe default to fall
+    // back on. Every degraded branch above converted its own failure
+    // to a success before jumping, so the fail-closed contract (hop
+    // left unset = the field verdict) and the epilogue agree.
+    ReleaseStr(pwzVioInPlaceCapable);
+    ReleaseStr(pwzUpgradeDetected);
+    er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
+    return WcaFinalize(er);
+}
+
 UINT __stdcall ProcessPackages(
     MSIHANDLE hInstall
     )
@@ -151,14 +318,17 @@ UINT __stdcall ProcessPackages(
     WcaLog(LOGMSG_STANDARD, "Keep devices on uninstall = '%ws'.", bKeepDevices ? L"yes" : L"no");
 
     // VIO_INPLACE_HOP is set in THIS session by the immediate
-    // CA_SetVioInPlaceHop custom action, sequenced right after AppSearch:
-    // AppSearch reads the in-place capability marker (the
-    // NetInPlaceCapable registry value a capable build writes under its
-    // NetKVM feature) into VIO_INPLACE_CAPABLE while the related product
-    // is still fully installed, and the CA folds that answer together
-    // with WIX_UPGRADE_DETECTED (set by FindRelatedProducts) into the
-    // hop verdict. A set verdict means the product being removed is
-    // itself in-place-capable: its uninstall keeps the devices, so if
+    // DeriveInPlaceHop custom action below, sequenced right after
+    // AppSearch: AppSearch reads the in-place capability marker (the
+    // InPlaceCapable registry value a capable build writes through its
+    // always-installed root feature) into VIO_INPLACE_CAPABLE while the
+    // related product is still fully installed, and the CA folds that
+    // answer together with WIX_UPGRADE_DETECTED (set by FindRelated-
+    // Products) AND the related product's own FE_network_driver feature
+    // state (MsiQueryFeatureState against every detected ProductCode)
+    // into the hop verdict. A set verdict means the product being
+    // removed is itself in-place-capable and actually managed the
+    // network stack: its uninstall keeps the devices, so if
     // THIS install rolls back, the rollback must keep them as well
     // instead of deleting the devnodes mid-failure (the old product's
     // RollbackUninstall then re-binds the old driver over the
@@ -405,7 +575,9 @@ UINT __stdcall UninstallPackages(
         // KEEP_DEVICES_ON_UPGRADE is set by ProcessPackages for an
         // upgrade-driven removal (the uninstall data, from
         // UPGRADINGPRODUCTCODE) and, when the removed product is itself
-        // in-place-capable, in the install data that RollbackInstall
+        // in-place-capable AND installed its network driver feature
+        // (VIO_INPLACE_HOP, the DeriveInPlaceHop verdict), in the
+        // install data that RollbackInstall
         // consumes on a rolled-back install (from VIO_INPLACE_HOP); it
         // is clear on a true uninstall, on a rolled-back fresh install
         // and on a rolled-back upgrade from an old, churning product.

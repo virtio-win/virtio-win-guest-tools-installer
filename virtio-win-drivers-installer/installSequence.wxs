@@ -15,28 +15,39 @@
                  (sequence 25, the MajorUpgrade-authored position) and
                  sets WIX_UPGRADE_DETECTED when a related product will
                  be removed; AppSearch follows (50) and reads the
-                 in-place capability marker from under the NetKVM
-                 feature of the product still fully installed -
-                 RemoveExistingProducts is far later (right after
+                 in-place capability marker the product still fully
+                 installed wrote at its own install - the value sits in
+                 the always-installed root feature component, so it
+                 exists whatever feature selection built that product -
+                 and RemoveExistingProducts is far later (right after
                  InstallInitialize at 1500, per this package's
                  MajorUpgrade Schedule="afterInstallInitialize"), so
-                 the marker cannot have been removed yet. This type-51
-                 property assignment (immediate, runs in the client)
-                 then folds the two answers into VIO_INPLACE_HOP, which
-                 every consumer below reads: the deferred restore pair
+                 neither the marker nor the related products can have
+                 been removed yet. This immediate CA (immediate: it
+                 runs inside the executing msiexec session, before the
+                 transaction script is built) then folds THREE answers
+                 into
+                 VIO_INPLACE_HOP, which every consumer below reads: the
+                 deferred restore pair
                  and its rollback twin (the sequence conditions here)
                  and the immediate ProcessPackages keep-bit decision
-                 (driverInstall.wxs, sequenced after InstallFiles).
-                 Authored in the execute sequence only: every consumer
-                 runs there, and AppSearch/FindRelatedProducts re-run
-                 there even after a full-UI pass, so the verdict is
-                 re-derived on the sequence that acts on it. Its
-                 position between AppSearch and RemoveExistingProducts
-                 keeps it out of the deferred-before-REP window whose
-                 misuse raises MSI error 2613 on real upgrades - an
-                 immediate CA there is legal, and this one sits far
-                 from it in any case. -->
-            <Custom Action='CA_SetVioInPlaceHop' After='AppSearch' Condition="VIO_INPLACE_CAPABLE AND WIX_UPGRADE_DETECTED" />
+                 (driverInstall.wxs, sequenced after InstallFiles):
+                 AppSearch found the capability marker, FindRelated-
+                 Products found related products to remove, and - the
+                 part a property assignment cannot do - the CA queried
+                 each detected ProductCode for its FE_network_driver
+                 feature state, so the in-place verdict additionally
+                 proves the removed product actually installed the
+                 network stack. Authored in the execute sequence only:
+                 every consumer runs there, and AppSearch/FindRelated-
+                 Products re-run there even after a full-UI pass, so
+                 the verdict is re-derived on the sequence that acts
+                 on it. Its position between AppSearch and Remove-
+                 ExistingProducts keeps it out of the deferred-before-
+                 REP window whose misuse raises MSI error 2613 on real
+                 upgrades - an immediate CA there is legal, and this
+                 one sits far from it in any case. -->
+            <Custom Action='CA_DeriveInPlaceHop' After='AppSearch' Condition="VIO_INPLACE_CAPABLE AND WIX_UPGRADE_DETECTED" />
             <!-- The restore runs on fresh installs and on upgrades from
                  OLD, device-churning products - their uninstall saved the
                  live configuration to viocfg.cfg, and re-applying it is
@@ -49,12 +60,13 @@
                  the live configuration (the restore leaves the file on
                  disk after consuming it). The discriminator is
                  VIO_INPLACE_HOP, set in this (new) session by
-                 CA_SetVioInPlaceHop above when the related product left
-                 the in-place capability marker - the registry value
-                 under the NetKVM feature that exists exactly when a
-                 capable build kept the devices on an upgrade-driven
-                 removal - so the classification describes what the
-                 removed product actually did, and the version-range
+                 CA_DeriveInPlaceHop above when the related product left
+                 the in-place capability marker AND that product's
+                 FE_network_driver feature reports installed - the
+                 product-level registry value a capable build writes on
+                 every install, plus the proof it actually managed the
+                 network stack - so the classification describes what
+                 the removed product actually did, and the version-range
                  bookkeeping is replaced by the marker search. The
                  classifier runs immediately after AppSearch (this
                  sequence, before everything else custom here), so the
