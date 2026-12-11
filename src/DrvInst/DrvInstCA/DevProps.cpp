@@ -35,9 +35,22 @@ DevProps::DevProps(const PCWSTR inf_name) : m_InfName(inf_name)
     ZeroMemory(&m_DriverVersion, sizeof(m_DriverVersion));
 };
 
-bool DevProps::Init(bool bInstall)
+bool DevProps::Init(bool bInstall, bool bConsumeRecord)
 {
-    if (!bInstall && !FileExists())
+    // The fallback below is the record-CONSUMING lookup: when the
+    // source INF is gone it seeds this object from the component
+    // registry key and then DELETES the key, so the record survives
+    // exactly one pass. That is right for a true uninstall - the
+    // record exists to make the package removable, the package is
+    // being removed, the record goes away with it - and wrong for a
+    // keep operation: keeping the package while consuming the only
+    // record tying it to this component leaves the retained package
+    // unreachable to a later uninstall without the source INF. Keep
+    // operations therefore pass bConsumeRecord = false: with the
+    // source INF present nothing changes (the fallback never runs), and
+    // with the INF gone the fallback is skipped so Init fails without
+    // touching the record - which keeps for the consumer that needs it.
+    if (!bInstall && bConsumeRecord && !FileExists())
     {
         GetComponentRegKey();
     }
@@ -618,13 +631,22 @@ bool DevProps::FindOemFile()
     return bfound;
 }
 
-bool DevProps::SetComponentRegKey()
+ComponentRecordStatus DevProps::SetComponentRegKey()
 {
     HKEY hRootKey;
     std::wstring rootkey = TEXT("SOFTWARE\\RedHat\\Virtio-Win\\Components\\");
     std::wstring dirkey = GetComponentName();
     rootkey += dirkey;
     LONG nError = ERROR_SUCCESS;
+    // Every value write below must succeed for the record to be what it
+    // claims: a key that was created while a value write failed is a
+    // record that locates nothing - at best. The outcome names the step
+    // that decided it, so the caller's consequence line can tell a
+    // nothing-written record (the package is stranded for later
+    // uninstallers without the source INF) from a partial one (it may
+    // be) from a close-only failure (the values are all on the registry
+    // and the record stands).
+    ComponentRecordStatus status = ComponentRecordWritten;
 
     nError = RegOpenKeyEx(HKEY_LOCAL_MACHINE, rootkey.c_str(), 0, KEY_ALL_ACCESS, &hRootKey);
 
@@ -636,7 +658,7 @@ bool DevProps::SetComponentRegKey()
     if (nError != ERROR_SUCCESS)
     {
         LogReport(HRESULT_FROM_WIN32(nError), L"Error opening or creating a key err = 0x%x: %ws", nError, GetErrorString(nError));
-        return false;
+        return ComponentRecordOpenFailed;
     }
 
     std::wstring oem_name = GetOemName();
@@ -648,6 +670,7 @@ bool DevProps::SetComponentRegKey()
         if (nError != ERROR_SUCCESS)
         {
             LogReport(HRESULT_FROM_WIN32(nError), L"RegSetValueEx for oem value failed err = 0x%x: %ws", nError, GetErrorString(nError));
+            status = ComponentRecordIncomplete;
         }
     }
 
@@ -660,6 +683,7 @@ bool DevProps::SetComponentRegKey()
         if (nError != ERROR_SUCCESS)
         {
             LogReport(HRESULT_FROM_WIN32(nError), L"RegSetValueEx for strongname value failed err = 0x%x: %ws", nError, GetErrorString(nError));
+            status = ComponentRecordIncomplete;
         }
     }
 
@@ -668,9 +692,51 @@ bool DevProps::SetComponentRegKey()
     if (nError != ERROR_SUCCESS)
     {
         LogReport(HRESULT_FROM_WIN32(nError), L"RegCloseKey failed err = 0x%x: %ws", nError, GetErrorString(nError));
+        // A value write that already failed stays the deciding step: the
+        // close error never downgrades an incomplete record to written.
+        return ComponentRecordIncomplete == status ? ComponentRecordIncomplete : ComponentRecordCloseFailed;
+    }
+    return status;
+}
+
+bool DevProps::RecordComponentRegKey(const PCWSTR because)
+{
+    // The component key is the only record tying the driver store
+    // package to this component for consumers that run without the
+    // source INF (DevProps::Init(false) -> GetComponentRegKey). Such a
+    // record is honest only when it names a real package: the driver
+    // store location must be resolved first (FindStrongName), and the
+    // write must complete. A record cannot be fabricated for either
+    // failure, so the consequence is logged HERE, at the point of
+    // loss, with the verdict context that led to the attempt - and
+    // NAMED BY THE STEP THAT FAILED, because the step decides the
+    // consequence: nothing written strands the package, a partial
+    // record may strand it (its load-bearing value may or may not be
+    // among the survivors), and a close-only failure strands nothing
+    // (the record stands and the line must not claim otherwise). The
+    // pass verdicts that reached this point are unchanged either way:
+    // the driver update and the package staging report what they
+    // achieved, the record reports itself.
+    if (!FindStrongName())
+    {
+        LogReport(S_OK, L"%ws: the component record for %ws was NOT written (%s): no driver store location could be resolved - a later uninstall that runs without the source INF will not find the package", WFUNCTION, GetComponentName().c_str(), because);
         return false;
     }
-    return true;
+    switch (SetComponentRegKey())
+    {
+    case ComponentRecordWritten:
+        return true;
+    case ComponentRecordCloseFailed:
+        LogReport(S_OK, L"%ws: the component record for %ws was written, but closing its key failed (%s; see the error line above) - the record stands", WFUNCTION, GetComponentName().c_str(), because);
+        return true;
+    case ComponentRecordOpenFailed:
+        LogReport(S_OK, L"%ws: the component record for %ws was NOT written (%s): no component key could be opened or created - a later uninstall that runs without the source INF will not find the package", WFUNCTION, GetComponentName().c_str(), because);
+        return false;
+    case ComponentRecordIncomplete:
+    default:
+        LogReport(S_OK, L"%ws: the component record for %ws is INCOMPLETE (%s): a registry value write failed - a later uninstall that runs without the source INF may not find the package", WFUNCTION, GetComponentName().c_str(), because);
+        return false;
+    }
 }
 
 bool DevProps::GetComponentRegKey()
@@ -760,6 +826,17 @@ bool DevDriver::UnInstall(bool bKeepDevices)
         // so the immediate ProcessPackages captured it into the
         // CustomActionData flags that led here.
         //
+        // The ORDINARY REP-driven keep does not reach this branch: the
+        // session's RemoveFiles has already deleted the product's own INF
+        // files by the time the deferred CA runs, and with the
+        // record-consuming fallback disabled the caller's Init(false) fails
+        // first - Uninstall in CustomAction.cpp logs the keep-decision line
+        // in that case (the same 'upgrade-driven removal: keeping the
+        // devices' wording). This branch runs for the INF-present keeps (a
+        // re-sequenced RemoveFiles in this session's own table, or a
+        // future keep route that leaves the files - wherever REP itself
+        // sits, this authored table runs RemoveFiles first).
+        //
         // Keep the devices: the new product's Install() re-binds the present
         // devices in place via UpdateDriverForPlugAndPlayDevices with
         // INSTALLFLAG_FORCE, which preserves the connection GUID and every
@@ -779,6 +856,14 @@ bool DevDriver::UnInstall(bool bKeepDevices)
         // package the devices may still be loading from - at best redundant
         // (the new install stages its own copy) and at worst a delayed
         // delete that asks for a reboot mid-upgrade.
+        //
+        // The component record survives too. The caller's Init ran with
+        // the record-consuming fallback disabled (Uninstall in
+        // CustomAction.cpp, bConsumeRecord = false), so a keep operation
+        // that reaches here without the source INF no longer consumes the
+        // registry key that ties the retained package to this component -
+        // the one consumer that can still locate the package for a later
+        // uninstall keeps its record.
         //
         // The rollback twins thread the same decision: when the related
         // product being removed is itself in-place-capable
@@ -810,6 +895,32 @@ bool DevDriver::Install()
     {
         Err = InstallOEMInf();
     }
+    else if ((Err != NO_ERROR) && !bAnyUpdatedInPlace)
+    {
+        // Staging on the failed pass, when nothing updated in place:
+        // every attempted model was absent or failed, so the package
+        // would otherwise never reach the driver store, and devices
+        // that appear later would find no driver - the pre-multimodel
+        // pass staged exactly in this case (its loop only escaped
+        // through a successful update or the
+        // ERROR_NO_SUCH_DEVINST fallthrough), and the per-model
+        // rewrite accidentally dropped it. The retained error stays
+        // the verdict: staging is bookkeeping for the package, not an
+        // update of any present device. A successful staging is
+        // recorded like the soft fallthrough above, so the staged
+        // package stays reachable to a later uninstall without the
+        // source INF. When at least one model DID update in place the
+        // package is already in the store and this branch stays away -
+        // the retained-failure path below owns the record there.
+        if (InstallOEMInf() == NO_ERROR)
+        {
+            RecordComponentRegKey(L"the pass retained a failure and staged the package for devices that appear later");
+        }
+        else
+        {
+            LogReport(S_OK, L"%ws: staging after the failed pass did not complete; devices that appear later will find no package for %ws", WFUNCTION, GetFullPath());
+        }
+    }
 
     if ((Err == NO_ERROR) || (Err == ERROR_NO_SUCH_DEVINST))
     {
@@ -820,8 +931,7 @@ bool DevDriver::Install()
             MarkDevicesAsNeedReinstall(NonPresentDevs);
             SetupDiDestroyDeviceInfoList(NonPresentDevs);
         }
-        FindStrongName();
-        SetComponentRegKey();
+        RecordComponentRegKey(L"the install pass succeeded");
         return true;
     }
 
@@ -839,9 +949,10 @@ bool DevDriver::Install()
         // GetComponentRegKey exactly then - a relocated or removed
         // INSTALLERDIR, or a later pass after the files are gone)
         // would find no entry and leave the partially installed
-        // package unreachable in the driver store.
-        FindStrongName();
-        SetComponentRegKey();
+        // package unreachable in the driver store. No staging here:
+        // the successful update call already imported the package, and
+        // SetupCopyOEMInf would only re-find the same store copy.
+        RecordComponentRegKey(L"the pass retained a failure but updated at least one model in place");
     }
 
     LogReport(HRESULT_FROM_WIN32(Err), L"Install failed err = 0x%x: %ws", Err, GetErrorString(Err));

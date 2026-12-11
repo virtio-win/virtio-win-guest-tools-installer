@@ -53,11 +53,36 @@ typedef struct _DRV_VERSION
     UINT build;
 }DRV_VERSION, * PDRV_VERSION;
 
+// The outcome of a component-key write, naming the step that decided
+// it - the caller's consequence log is honest only if it knows WHICH
+// step failed. OpenFailed: no key could be opened or created, nothing
+// was written. Incomplete: at least one registry value write failed;
+// the key exists and may hold a partial record whose load-bearing
+// strongname value may or may not be among the survivors. CloseFailed:
+// every value write succeeded and only the final RegCloseKey failed -
+// the record IS on the registry and locates the package, so it counts
+// as written. Written: the record is complete. Declared BEFORE DevProps:
+// SetComponentRegKey returns it from its member declaration.
+enum ComponentRecordStatus {
+    ComponentRecordOpenFailed,
+    ComponentRecordIncomplete,
+    ComponentRecordCloseFailed,
+    ComponentRecordWritten,
+};
+
 class DevProps
 {
 public:
     DevProps(const PCWSTR inf_name);
-    bool Init(bool bInstall = true );
+    // bConsumeRecord: whether Init(false) may fall back to the
+    // record-CONSUMING registry lookup (GetComponentRegKey seeds this
+    // object from the component key and deletes it) when the source
+    // INF is gone. True for the uninstall that removes the package -
+    // the record exists to make it removable and dies with it. False
+    // for keep operations, which retain the package and must retain
+    // the record that locates it for a later pass; with the INF gone
+    // such an Init fails while leaving the record untouched.
+    bool Init(bool bInstall = true, bool bConsumeRecord = true );
     ~DevProps() {};
     const wchar_t* GetFullPath();
     LPCGUID GetClassGUID();
@@ -87,8 +112,21 @@ private:
     void ObtainDevHWIDs();
     void GetSrcFiles();
 protected:
-    bool SetComponentRegKey(void);
+    ComponentRecordStatus SetComponentRegKey(void);
     bool GetComponentRegKey(void);
+    // Resolve the package's driver store location and write the
+    // component key that ties it to this component. Refuses to claim
+    // completion when the record could not be written or completed:
+    // the store location must be resolved first (FindStrongName), and
+    // SetComponentRegKey reports WHICH step failed (OpenFailed, an
+    // incomplete value write, or only the close) so the consequence
+    // logged at the point of loss - with the caller-supplied verdict
+    // context - names the truth for each case: a nothing-written record
+    // strands the package for a later uninstall without the source INF;
+    // an incomplete one may; a close-only failure stands as written.
+    // The pass verdict is never changed by the record's outcome - the
+    // driver update reports what it achieved.
+    bool RecordComponentRegKey(const PCWSTR because);
     bool FindStrongName(void);
     bool FindOemFile();
 
@@ -139,7 +177,9 @@ private:
     // ID - the two shapes are logged distinctly; Install() stages the
     // package instead. Otherwise the first retained error: a present
     // model failed to update, and every failed model is named in the
-    // MSI log.
+    // MSI log - and Install() stages the package for devices that
+    // appear later whenever NO model updated in place (every attempt
+    // was absent or failed), keeping the retained error as its verdict.
     DWORD UpdateDriver(bool& bAnyUpdatedInPlace);
     HDEVINFO FindNonPresentDevices();
     VOID MarkDevicesAsNeedReinstall(
