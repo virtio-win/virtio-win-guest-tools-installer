@@ -19,8 +19,8 @@
                  installed wrote at its own install - the value sits in
                  the always-installed root feature component, so it
                  exists whatever feature selection built that product -
-                 and RemoveExistingProducts is far later (right after
-                 InstallInitialize at 1500, per this package's
+                 and RemoveExistingProducts is far later (immediately
+                 after InstallInitialize, per this package's
                  MajorUpgrade Schedule="afterInstallInitialize"), so
                  neither the marker nor the related products can have
                  been removed yet. This immediate CA (immediate: it
@@ -76,9 +76,13 @@
                  captured file would only hand the restore a snapshot to
                  mis-apply over the live settings. Fresh installs have
                  WIX_UPGRADE_DETECTED unset. VIO_CONFIG_HOOK_DISABLE
-                 silences the pair at the command line. Both WIX_UPGRADE_DETECTED
-                 and VIO_INPLACE_HOP come from FindRelatedProducts, which
-                 runs well before this slot in both sequences. -->
+                 silences the pair at the command line.
+                 WIX_UPGRADE_DETECTED comes from FindRelatedProducts
+                 (sequence 25, first of all here); VIO_INPLACE_HOP is set
+                 by the CA_SetVioInPlaceHop classifier above, right after
+                 AppSearch resolves the removed product's capability
+                 marker. Both are settled well before this slot in the
+                 execute sequence. -->
             <Custom Action='CA_ConfigHookCapture' Before='RemoveExistingProducts' Condition="WIX_UPGRADE_DETECTED AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
             <!-- The configuration restore: the DEFERRED counterpart,
                  running SYSTEM-elevated after the new drivers are
@@ -87,34 +91,50 @@
                  occupied), so the MAC-keyed script finds the new
                  adapters and re-applies the captured settings.
 
-                 The condition keeps the restore on fresh installs and on
-                 upgrades from old, churning products - a fresh install
-                 consumes a pre-existing backup when one is there (the
-                 manual pre-upgrade export, or a file left by an earlier
-                 field hop; the CA treats a missing file as a benign
-                 no-op, so a clean machine is untouched) - and skips it
-                 on upgrades from in-place-capable products: those keep
-                 the devices, nothing to restore, and a stale backup
-                 would be mis-applied over the live configuration. -->
-            <Custom Action='CA_ConfigHookRestore' Before='InstallFinalize' Condition="NOT Installed AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
+                 The condition schedules the restore ONLY on genuine
+                 upgrade sessions (WIX_UPGRADE_DETECTED) and on explicit
+                 VIO_CONFIG_HOOK_CONSUME requests:
+
+                 - A default fresh install consumes NOTHING: the restore
+                   is not scheduled at all, so a backup file left by a
+                   manual export, an earlier era or a hostile standard
+                   user can never be applied over a clean install
+                   unnoticed. Consumption on a fresh install is the
+                   operator's explicit, per-install decision
+                   (VIO_CONFIG_HOOK_CONSUME=1), and the CA then
+                   presence-checks and applies (or reports the benign
+                   miss) - see RunRestorePolicy in ConfigHook.cpp.
+                 - Upgrades from old, churning products run the restore,
+                   applying only what their own capture verified and
+                   altered (a capture that failed under the ignore
+                   policy arms nothing and the leftover is not
+                   consumed).
+                 - Upgrades from in-place-capable products are excluded
+                   (NOT VIO_INPLACE_HOP): those keep the devices, nothing
+                   to restore, and a stale backup would be mis-applied
+                   over the live configuration. -->
+            <Custom Action='CA_ConfigHookRestore' Before='InstallFinalize' Condition="(WIX_UPGRADE_DETECTED OR VIO_CONFIG_HOOK_CONSUME) AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
             <Custom Action='CA_SetVioConfigHookArms' Before='CA_ConfigHookRestore' />
-            <!-- The rollback twin of the restore, mirroring its
-                 condition: when a field-hop install rolls back, the
-                 captured JSON is still on disk (an immediate action's
-                 file writes persist outside the transaction) and the
-                 re-created devices still carry default settings, so the
-                 twin re-applies the full configuration mid-rollback. A
-                 missing backup is a benign no-op inside the CA, keeping
-                 the twin silent on rolled-back fresh installs and
-                 in-place hops. The slot (after RemoveFiles) is
-                 byte-identical to the legacy restore pair's rollback
-                 twin; the re-apply is MAC-keyed and idempotent, so it is
-                 correct against whichever adapter state exists at its
-                 moment in the rollback playback - the old product's own
-                 rollback restore (vintage viocfg IPs, at best) and this
-                 full-set one re-apply the same source configuration in
-                 either order, exactly as the hook design documents. -->
-            <Custom Action='CA_ConfigHookRollbackRestore' After='RemoveFiles' Condition="NOT Installed AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
+            <!-- The rollback twin of the restore, mirroring its schedule
+                 and its consumption policy: when a field-hop install
+                 rolls back, the captured JSON is still on disk (an
+                 immediate action's file writes persist outside the
+                 transaction) and the re-created devices still carry
+                 default settings, so the twin re-applies the full
+                 configuration mid-rollback - only what this session's
+                 capture armed (or an explicit consume request named). A
+                 missing backup and an unarmed location are benign no-ops
+                 inside the CA, keeping the twin silent on rolled-back
+                 fresh installs and in-place hops. The slot (after
+                 RemoveFiles) is byte-identical to the legacy restore
+                 pair's rollback twin; the re-apply is MAC-keyed and
+                 idempotent, so it is correct against whichever adapter
+                 state exists at its moment in the rollback playback -
+                 the old product's own rollback restore (vintage viocfg
+                 IPs, at best) and this full-set one re-apply the same
+                 source configuration in either order, exactly as the
+                 hook design documents. -->
+            <Custom Action='CA_ConfigHookRollbackRestore' After='RemoveFiles' Condition="(WIX_UPGRADE_DETECTED OR VIO_CONFIG_HOOK_CONSUME) AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
             <Custom Action='CA_SetVioConfigHookRollbackArms' Before='CA_ConfigHookRollbackRestore' />
             <Custom Action='CA_ScheduleReboot' After='InstallFinalize' Condition='REMOVE&lt;&gt;"ALL" AND REINSTALL&lt;&gt;"" AND REINSTALLMODE&lt;&gt;""' />
         </InstallExecuteSequence>
