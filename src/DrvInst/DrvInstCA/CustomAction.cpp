@@ -150,24 +150,30 @@ UINT __stdcall ProcessPackages(
     WcaLog(LOGMSG_STANDARD, "UPGRADINGPRODUCTCODE = '%ws'.", pwzUpgradingProductCode);
     WcaLog(LOGMSG_STANDARD, "Keep devices on uninstall = '%ws'.", bKeepDevices ? L"yes" : L"no");
 
-    // VIO_INPLACE_HOP is set by FindRelatedProducts in THIS session,
-    // from the version-ranged Upgrade-table row authored in
-    // installer.wxs, when the related product being removed is itself
-    // in-place-capable: its uninstall keeps the devices, so if THIS
-    // install rolls back, the rollback must keep them as well instead
-    // of deleting the devnodes mid-failure (the old product's
+    // VIO_INPLACE_HOP is set in THIS session by the immediate
+    // CA_SetVioInPlaceHop custom action, sequenced right after AppSearch:
+    // AppSearch reads the in-place capability marker (the
+    // NetInPlaceCapable registry value a capable build writes under its
+    // NetKVM feature) into VIO_INPLACE_CAPABLE while the related product
+    // is still fully installed, and the CA folds that answer together
+    // with WIX_UPGRADE_DETECTED (set by FindRelatedProducts) into the
+    // hop verdict. A set verdict means the product being removed is
+    // itself in-place-capable: its uninstall keeps the devices, so if
+    // THIS install rolls back, the rollback must keep them as well
+    // instead of deleting the devnodes mid-failure (the old product's
     // RollbackUninstall then re-binds the old driver over the
     // still-present devices). The decision has to be captured here,
     // into the install CustomActionData that the deferred actions and
     // their rollback twins consume - a deferred or rollback CA cannot
     // read session properties at execution time. During
     // RemoveExistingProducts this session is the OLD product's, where
-    // FindRelatedProducts is skipped and the property stays empty -
-    // harmless, because the old session only builds uninstall data,
-    // which this property never gates. As above, a failed read is not
-    // an empty one: with the decision unreadable this must-succeed
-    // action refuses to arm a rollback path that could destroy exactly
-    // the devices it exists to protect.
+    // WIX_UPGRADE_DETECTED stays empty (its upgrade detection cannot
+    // see the newer product as removable), so the CA leaves the
+    // property empty - harmless, because the old session only builds
+    // uninstall data, which this property never gates. As above, a
+    // failed read is not an empty one: with the decision unreadable
+    // this must-succeed action refuses to arm a rollback path that
+    // could destroy exactly the devices it exists to protect.
     hr = WcaGetProperty(L"VIO_INPLACE_HOP", &pwzVioInPlaceHop);
     ExitOnFailure(hr, "failed to read the VIO_INPLACE_HOP property");
     bInPlaceHop = (pwzVioInPlaceHop && *pwzVioInPlaceHop != L'\0');
