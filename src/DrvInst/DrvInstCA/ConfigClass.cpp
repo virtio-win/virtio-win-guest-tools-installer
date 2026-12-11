@@ -33,20 +33,6 @@
 static const int RESTORE_MAX_RETRIES = 5;
 static const DWORD RESTORE_RETRY_DELAY_MS = 3000;
 
-// Routes are retried separately from the adapter retry loop: once the
-// adapter has been matched, only the routes that are still missing are
-// re-attempted, with a short delay - the transient window (the WMI
-// stack settling right after EnableStatic) is much shorter than the
-// device re-enumeration the adapter loop waits for
-static const int ROUTE_RESTORE_ATTEMPTS = 5;
-static const DWORD ROUTE_RETRY_DELAY_MS = 1000;
-
-// A failed route collection is retried in place, like a failed route
-// creation: a transient failure must not silently drop routes from
-// the capture
-static const int ROUTE_COLLECT_ATTEMPTS = 3;
-static const DWORD ROUTE_COLLECT_RETRY_DELAY_MS = 1000;
-
 Config::Config(const PCWSTR filename)
 {
     nac = nullptr;
@@ -97,208 +83,37 @@ void Config::Close()
 
 bool ConfigWrite::Run()
 {
-    // Static routes are not part of Win32_NetworkAdapterConfiguration,
-    // so collect them separately, keyed by the interface index, to be
-    // able to attach them to the owning adapter below. A failed
-    // collection is retried in place (each attempt uses a fresh map,
-    // CollectStaticRoutes accumulates into it): a transient failure
-    // must not silently drop routes, and a persistent one keeps the
-    // partial collection of the last attempt instead of losing it.
-    std::map<int, std::vector<RouteConfig> > routes;
-
-    for (int attempt = 1; attempt <= ROUTE_COLLECT_ATTEMPTS; attempt++)
-    {
-        std::map<int, std::vector<RouteConfig> > collected;
-
-        if (CollectStaticRoutes(collected))
-        {
-            routes.swap(collected);
-            break;
-        }
-
-        LogReport(S_OK, L"Failed to collect static routes (attempt %d of %d)",
-                 attempt, ROUTE_COLLECT_ATTEMPTS);
-
-        if (attempt == ROUTE_COLLECT_ATTEMPTS)
-        {
-            routes.swap(collected);
-            LogReport(S_OK, L"Saving the network settings with a possibly "
-                     L"incomplete route collection");
-        }
-        else
-        {
-            Sleep(ROUTE_COLLECT_RETRY_DELAY_MS);
-        }
-    }
-
     if (nac->GetInstances())
     {
         while (nac->MoveNext())
         {
             std::wstring srvname = nac->GetStringProperty(SRVSNAME);
-            if ((srvname.compare(NETKVM)) == 0)
+            if (nac->GetBoolProperty(IPEN) &&
+                !nac->GetBoolProperty(DHCPEN) &&
+                (srvname.compare(NETKVM)) == 0)
             {
-                int ifindex = nac->GetIntProperty(IFINDEX);
-                if (nac->IsReadFailed())
-                {
-                    // The interface index is unknown, so the route lookup
-                    // below misses and the adapter is saved without its
-                    // routes: its IP configuration is more important, and
-                    // the collection retry above covers route-level
-                    // failures only. Log the loss instead of dropping it
-                    // silently.
-                    LogReport(S_OK, L"Failed to read the interface index "
-                             L"of mac=%ws, saving without routes",
-                             nac->GetStringProperty(MACADDR).c_str());
-                }
-                std::map<int, std::vector<RouteConfig> >::const_iterator it =
-                    routes.find(ifindex);
-                bool hasRoutes = (it != routes.end() && !it->second.empty());
-                // IPEnabled is only set for IPv4-bound adapters, but
-                // IPv6-only adapters can still own static routes
-                bool bStaticIP = nac->GetBoolProperty(IPEN) &&
-                    !nac->GetBoolProperty(DHCPEN);
-
-                if (!bStaticIP && !hasRoutes)
-                {
-                    // DHCP-enabled and IPv6-only adapters don't need
-                    // their IP settings saved, but they still can own
-                    // static routes
-                    continue;
-                }
-
-                LogReport(S_OK, L"srvname = %ws", srvname.c_str());
+                LogReport(S_OK, L"srvmane = %ws", srvname.c_str());
 
                 cf->WriteLine(STRING_FORMAT, MACADDR, VT_BSTR, nac->GetStringProperty(MACADDR).c_str());
-
-                if (bStaticIP)
-                {
-                    cf->WriteLine(STRING_FORMAT, DESCR, VT_BSTR, nac->GetStringProperty(DESCR).c_str());
-//                    cf->WriteLine(INTEGER_FORMAT, DHCPEN, VT_BOOL, nac->GetBoolProperty(DHCPEN));
-                    cf->WriteLine(STRING_FORMAT, IPADDR, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(IPADDR).c_str());
-                    cf->WriteLine(STRING_FORMAT, IPSUBNET, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(IPSUBNET).c_str());
-                    cf->WriteLine(INTEGER_FORMAT, IPCONMET, VT_I4, nac->GetIntProperty(IPCONMET));
-                    cf->WriteLine(STRING_FORMAT, DNSDOM, VT_BSTR, nac->GetStringProperty(DNSDOM).c_str());
-//                    cf->WriteLine(INTEGER_FORMAT, IPEN, VT_BOOL, nac->GetBoolProperty(IPEN));
-                    cf->WriteLine(STRING_FORMAT, DEFIPGW, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(DEFIPGW).c_str());
-                    cf->WriteLine(INTEGER_FORMAT, IPFLTSECEN, VT_BOOL, nac->GetBoolProperty(IPFLTSECEN));
-                    cf->WriteLine(STRING_FORMAT, DNSDMSUFSRCHORD, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(DNSDMSUFSRCHORD).c_str());
-                    cf->WriteLine(STRING_FORMAT, DNSHOSTNAME, VT_BSTR, nac->GetStringProperty(DNSHOSTNAME).c_str());
-                    cf->WriteLine(INTEGER_FORMAT, DNSWINSRES, VT_BOOL, nac->GetBoolProperty(DNSWINSRES));
-                    cf->WriteLine(STRING_FORMAT, DNSSRCHORD, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(DNSSRCHORD).c_str());
-                    cf->WriteLine(INTEGER_FORMAT, INDX, VT_I4, nac->GetIntProperty(INDX));
-                }
-
-                if (it != routes.end())
-                {
-                    for (size_t i = 0; i < it->second.size(); i++)
-                    {
-                        const RouteConfig& rc = it->second[i];
-                        std::wstring value = rc.dst_prefix + STRING_DELIM +
-                            rc.next_hop + STRING_DELIM +
-                            std::to_wstring(rc.metric);
-                        cf->WriteLine(STRING_FORMAT, ROUTE, VT_BSTR, value.c_str());
-                    }
-                }
+                cf->WriteLine(STRING_FORMAT, DESCR, VT_BSTR, nac->GetStringProperty(DESCR).c_str());
+//                cf->WriteLine(INTEGER_FORMAT, DHCPEN, VT_BOOL, nac->GetBoolProperty(DHCPEN));
+                cf->WriteLine(STRING_FORMAT, IPADDR, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(IPADDR).c_str());
+                cf->WriteLine(STRING_FORMAT, IPSUBNET, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(IPSUBNET).c_str());
+                cf->WriteLine(INTEGER_FORMAT, IPCONMET, VT_I4, nac->GetIntProperty(IPCONMET));
+                cf->WriteLine(STRING_FORMAT, DNSDOM, VT_BSTR, nac->GetStringProperty(DNSDOM).c_str());
+//                cf->WriteLine(INTEGER_FORMAT, IPEN, VT_BOOL, nac->GetBoolProperty(IPEN));
+                cf->WriteLine(STRING_FORMAT, DEFIPGW, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(DEFIPGW).c_str());
+                cf->WriteLine(INTEGER_FORMAT, IPFLTSECEN, VT_BOOL, nac->GetBoolProperty(IPFLTSECEN));
+                cf->WriteLine(STRING_FORMAT, DNSDMSUFSRCHORD, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(DNSDMSUFSRCHORD).c_str());
+                cf->WriteLine(STRING_FORMAT, DNSHOSTNAME, VT_BSTR, nac->GetStringProperty(DNSHOSTNAME).c_str());
+                cf->WriteLine(INTEGER_FORMAT, DNSWINSRES, VT_BOOL, nac->GetBoolProperty(DNSWINSRES));
+                cf->WriteLine(STRING_FORMAT, DNSSRCHORD, VT_ARRAY | VT_BSTR, nac->GetSafeArrayProperty(DNSSRCHORD).c_str());
+                cf->WriteLine(INTEGER_FORMAT, INDX, VT_I4, nac->GetIntProperty(INDX));
                 // ServiceName must be last: ConfigRead::Run() uses it as the adapter block boundary
                 cf->WriteLine(STRING_FORMAT, SRVSNAME, VT_BSTR, srvname.c_str());
             }
         }
-
-        // WriteLine failures are not propagated, so verify the stream
-        // before declaring success: a write or flush error (e.g. a
-        // full disk) must fail the capture so that Save reports it,
-        // instead of trusting a truncated file
-        if (fflush(cf->GetHandle()) != 0 || ferror(cf->GetHandle()))
-        {
-            LogReport(S_OK, L"Failed to write the configuration file");
-            return false;
-        }
-
-        return true;
     }
-
-    LogReport(S_OK, L"Cannot enumerate %ws instances", CLASS_NAME);
-    return false;
-}
-
-bool ConfigWrite::CollectStaticRoutes(std::map<int, std::vector<RouteConfig> >& routes)
-{
-    ManagementClass netroute(NETROUTE_CLASS, NETROUTE_NAMESPACE);
-
-    if (!netroute.GetInstances())
-    {
-        LogReport(S_OK, L"Cannot enumerate %ws instances", NETROUTE_CLASS);
-        return false;
-    }
-
-    int total = 0;
-    bool read_failed = false;
-
-    while (netroute.MoveNext())
-    {
-        // Only save manually added routes (route add -p, netsh,
-        // New-NetRoute); connected, DHCP and autoconfigured routes
-        // are re-created by the TCP/IP stack itself.
-        if (netroute.GetIntProperty(ROUTEPROTO) != ROUTE_PROTO_NETMGMT)
-        {
-            if (netroute.IsReadFailed())
-            {
-                // The protocol read itself failed (returned 0, which
-                // doesn't match NetMgmt) — don't silently skip this route
-                LogReport(S_OK, L"Failed to read the route protocol");
-                read_failed = true;
-            }
-            continue;
-        }
-
-        RouteConfig rc;
-        int metric = 0;
-        bool route_ok = true;
-
-        // DestinationPrefix
-        rc.dst_prefix = netroute.GetStringProperty(DSTPREFIX);
-        if (netroute.IsReadFailed()) route_ok = false;
-
-        // NextHop
-        rc.next_hop = netroute.GetStringProperty(NEXTHOP);
-        if (netroute.IsReadFailed()) route_ok = false;
-
-        // RouteMetric
-        metric = netroute.GetIntProperty(ROUTEMETRIC);
-        if (netroute.IsReadFailed()) route_ok = false;
-
-        // InterfaceIndex
-        int ifindex = netroute.GetIntProperty(IFINDEX);
-        if (netroute.IsReadFailed()) route_ok = false;
-
-        if (!route_ok)
-        {
-            LogReport(S_OK, L"Skipping a route with unreadable properties");
-            read_failed = true;
-            continue;
-        }
-
-        if (rc.dst_prefix.empty())
-        {
-            continue;
-        }
-
-        rc.metric = (unsigned int)metric;
-        routes[ifindex].push_back(rc);
-        ++total;
-        LogReport(S_OK, L"Found a static route %ws via %ws (metric %d) on interface %d",
-                 rc.dst_prefix.c_str(), rc.next_hop.c_str(), rc.metric, ifindex);
-    }
-
-    if (netroute.IsEnumFailed() || read_failed)
-    {
-        LogReport(S_OK, L"Route collection incomplete after a partial "
-                 L"enumeration or a failed property read");
-        return false;
-    }
-
-    LogReport(S_OK, L"Collected %d static route(s)", total);
 
     return true;
 }
@@ -383,70 +198,10 @@ bool ConfigRead::ProcessString(std::vector<std::wstring>& vector)
     {
         cur.dns_host_name = vector[2].c_str();
     }
-    else if (method == ROUTE)
-    {
-        return ProcessRoute(vector);
-    }
     else
     {
         return false;
     }
-
-    return true;
-}
-
-bool ConfigRead::ProcessRoute(std::vector<std::wstring>& vector)
-{
-    // SplitStringAsVector consumes its input, so keep a copy for logging
-    std::wstring value = vector[2];
-    std::vector<std::wstring> fields = SplitStringAsVector(vector[2], STRING_DELIM);
-
-    if ((fields.size() < 2) || (fields.size() > 3) || fields[0].empty())
-    {
-        LogReport(S_OK, L"Skipping a malformed route entry '%ws'", value.c_str());
-        return false;
-    }
-
-    RouteConfig rc;
-    rc.dst_prefix = fields[0];
-    rc.next_hop = fields[1];
-
-    unsigned int metric = 0;
-
-    if (fields.size() == 3)
-    {
-        // An explicit metric must be a plain decimal number within
-        // the route provider's uint16 range (the writer only ever
-        // emits 0-65535, so anything else is damage or tampering):
-        // _wtoi("garbage") returns 0 and _wtoi("-1") casts to a huge
-        // unsigned value, and either would silently corrupt the
-        // restored route
-        const std::wstring& digits = fields[2];
-        // Leading zeros are skipped first so that the significant
-        // length can bound the conversion below: a digit run long
-        // enough to overflow _wtoi is out of the uint16 range anyway
-        const size_t start = digits.find_first_not_of(L'0');
-        const size_t significant = (start == std::wstring::npos) ?
-            0 : (digits.size() - start);
-        const bool numeric = !digits.empty() &&
-            (digits.find_first_not_of(L"0123456789") == std::wstring::npos);
-        // Five significant digits at most, so _wtoi cannot overflow
-        const int parsed = (numeric && (significant <= 5) &&
-            (start != std::wstring::npos)) ? _wtoi(digits.c_str() + start) : 0;
-
-        if (!numeric || (significant > 5) || (parsed > 65535))
-        {
-            LogReport(S_OK, L"Skipping a route entry with an invalid "
-                     L"metric '%ws'", value.c_str());
-            return false;
-        }
-
-        metric = (unsigned int)parsed;
-    }
-
-    rc.metric = metric;
-
-    cur.routes.push_back(rc);
 
     return true;
 }
@@ -597,25 +352,11 @@ bool ConfigRead::EnableStatic(AdapterConfig const& cfg, bool ipv4)
                 int ret = 0;
                 if (nac->ExecMethod(pInInstClass, ENSTATIC_METHOD, &ret, true))
                 {
-                    // Per the Win32_NetworkAdapterConfiguration
-                    // documentation, only 0 and 1 mean success (1: a
-                    // reboot is required).  The test must be exact:
-                    // WMI hands the uint32 return code over as a
-                    // signed VT_I4, so codes at or above 2^31 (e.g.
-                    // EnableStatic's 2147786788) arrive negative and
-                    // would pass a 'ret > 1' check as success
-                    if ((ret != 0) && (ret != 1))
+                    if (ret > 0)
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", ENSTATIC_METHOD, ret);
                     }
-                    else
-                    {
-                        if (ret == 1)
-                        {
-                            LogReport(S_OK, L"%ws method completed, a reboot is required", ENSTATIC_METHOD);
-                        }
-                        result = true;
-                    }
+                    result = true;
                 }
             }
             var1.vt = VT_EMPTY;
@@ -655,25 +396,11 @@ bool ConfigRead::SetDNSServer(AdapterConfig const& cfg)
                 int ret = 0;
                 if (nac->ExecMethod(pInInstClass, SETDNSSRCORD_METHOD, &ret, true))
                 {
-                    // Per the Win32_NetworkAdapterConfiguration
-                    // documentation, only 0 and 1 mean success (1: a
-                    // reboot is required).  The test must be exact:
-                    // WMI hands the uint32 return code over as a
-                    // signed VT_I4, so codes at or above 2^31 (e.g.
-                    // EnableStatic's 2147786788) arrive negative and
-                    // would pass a 'ret > 1' check as success
-                    if ((ret != 0) && (ret != 1))
+                    if (ret > 0)
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", SETDNSSRCORD_METHOD, ret);
                     }
-                    else
-                    {
-                        if (ret == 1)
-                        {
-                            LogReport(S_OK, L"%ws method completed, a reboot is required", SETDNSSRCORD_METHOD);
-                        }
-                        result = true;
-                    }
+                    result = true;
                 }
             }
             var1.vt = VT_EMPTY;
@@ -716,25 +443,11 @@ bool ConfigRead::EnableDNS(AdapterConfig const& cfg)
                 int ret = 0;
                 if (nac->ExecMethod(pInInstClass, ENDNS_METHOD, &ret, false))
                 {
-                    // Per the Win32_NetworkAdapterConfiguration
-                    // documentation, only 0 and 1 mean success (1: a
-                    // reboot is required).  The test must be exact:
-                    // WMI hands the uint32 return code over as a
-                    // signed VT_I4, so codes at or above 2^31 (e.g.
-                    // EnableStatic's 2147786788) arrive negative and
-                    // would pass a 'ret > 1' check as success
-                    if ((ret != 0) && (ret != 1))
+                    if (ret > 0)
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", ENDNS_METHOD, ret);
                     }
-                    else
-                    {
-                        if (ret == 1)
-                        {
-                            LogReport(S_OK, L"%ws method completed, a reboot is required", ENDNS_METHOD);
-                        }
-                        result = true;
-                    }
+                    result = true;
                 }
             }
             var3.vt = VT_EMPTY;
@@ -775,25 +488,11 @@ bool ConfigRead::SetGateWays(AdapterConfig const& cfg, bool ipv4)
                 int ret = 0;
                 if (nac->ExecMethod(pInInstClass, SETGW_METHOD, &ret, true))
                 {
-                    // Per the Win32_NetworkAdapterConfiguration
-                    // documentation, only 0 and 1 mean success (1: a
-                    // reboot is required).  The test must be exact:
-                    // WMI hands the uint32 return code over as a
-                    // signed VT_I4, so codes at or above 2^31 (e.g.
-                    // EnableStatic's 2147786788) arrive negative and
-                    // would pass a 'ret > 1' check as success
-                    if ((ret != 0) && (ret != 1))
+                    if (ret > 0)
                     {
                         LogReport(S_OK, L"%ws method completed with the error code %d", SETGW_METHOD, ret);
                     }
-                    else
-                    {
-                        if (ret == 1)
-                        {
-                            LogReport(S_OK, L"%ws method completed, a reboot is required", SETGW_METHOD);
-                        }
-                        result = true;
-                    }
+                    result = true;
                 }
             }
             var1.vt = VT_EMPTY;
@@ -809,182 +508,25 @@ bool ConfigRead::SetGateWays(AdapterConfig const& cfg, bool ipv4)
 
 bool ConfigRead::ApplyAdapterConfig(AdapterConfig const& cfg)
 {
-    // A failed call is logged and the restore proceeds: returning
-    // false here would also skip the routes of this adapter (the
-    // return value is a pre-existing contract). The flag keeps the
-    // failure visible to the restoration summary, which the
-    // matched-adapter count alone cannot be
-    bool bOK = true;
-
     if (!cfg.ipv4_addr.empty() && !EnableStatic(cfg, true))
-    {
-        bOK = false;
         LogReport(S_OK, L"EnableStatic IPv4 failed");
-    }
 
     if (!cfg.ipv6_addr.empty() && !EnableStatic(cfg, false))
-    {
-        bOK = false;
         LogReport(S_OK, L"EnableStatic IPv6 failed");
-    }
 
     if (!cfg.dns_serv_srch_ord.empty() && !SetDNSServer(cfg))
-    {
-        bOK = false;
         LogReport(S_OK, L"SetDNSServer failed");
-    }
 
     if (!cfg.ipv4_def_gw.empty() && !SetGateWays(cfg, true))
-    {
-        bOK = false;
         LogReport(S_OK, L"SetGateWays IPv4 failed");
-    }
 
     if (!cfg.ipv6_def_gw.empty() && !SetGateWays(cfg, false))
-    {
-        bOK = false;
         LogReport(S_OK, L"SetGateWays IPv6 failed");
-    }
 
     if (!cfg.dns_serv_srch_ord.empty() && !cfg.dns_dom_suff_srch_ord.empty() && !EnableDNS(cfg))
-    {
-        bOK = false;
         LogReport(S_OK, L"EnableDNS failed");
-    }
-
-    // Sticky for the whole run: a successful adapter later on must
-    // not clear an earlier failure
-    if (!bOK)
-    {
-        m_ip_config_failed = true;
-    }
 
     return true;
-}
-
-bool ConfigRead::RestoreRoutes(AdapterConfig& cfg, int ifIndex)
-{
-    if (cfg.routes.empty())
-    {
-        return true;
-    }
-
-    // The WMI connection, the method lookup and the route creation
-    // are retried together: a transient failure of any of them must
-    // not lose the routes, while routes already created successfully
-    // are never re-created (per-route restored flags)
-    for (int attempt = 1; attempt <= ROUTE_RESTORE_ATTEMPTS; attempt++)
-    {
-        ManagementClass netroute(NETROUTE_CLASS, NETROUTE_NAMESPACE);
-        CComPtr<IWbemClassObject> pInInstClass = nullptr;
-
-        if (!netroute.Connect())
-        {
-            LogReport(S_OK, L"Cannot connect to %ws (attempt %d of %d)",
-                     NETROUTE_NAMESPACE, attempt, ROUTE_RESTORE_ATTEMPTS);
-        }
-        else if (!netroute.GetMethod(CREATE_ROUTE_METHOD, pInInstClass))
-        {
-            LogReport(S_OK, L"Cannot get the %ws method of %ws (attempt %d of %d)",
-                     CREATE_ROUTE_METHOD, NETROUTE_CLASS,
-                     attempt, ROUTE_RESTORE_ATTEMPTS);
-        }
-        else
-        {
-            // PolicyStore is deliberately not passed: per the NetTCPIP
-            // documentation, a route created without it is written to both
-            // the active and the persistent store, surviving reboots just
-            // like 'route add -p' does.
-
-            bool bAll = true;
-
-            for (size_t i = 0; i < cfg.routes.size(); i++)
-            {
-                RouteConfig& rc = cfg.routes[i];
-
-                if (rc.restored)
-                {
-                    continue;
-                }
-
-                std::wstring next_hop = rc.next_hop;
-                if (next_hop.empty())
-                {
-                    // An empty next hop designates an on-link route; IPv6
-                    // prefixes always contain a colon, IPv4 ones never do
-                    next_hop = (rc.dst_prefix.find(L':') != std::wstring::npos) ?
-                        L"::" : L"0.0.0.0";
-                }
-
-                CComVariant var_prefix(rc.dst_prefix.c_str());
-                CComVariant var_nexthop(next_hop.c_str());
-                CComVariant var_ifindex((int)ifIndex);
-                CComVariant var_metric((int)rc.metric);
-                CComVariant var_protocol(ROUTE_PROTO_NETMGMT);
-                int ret = -1;
-
-                if (netroute.Put(pInInstClass, DSTPREFIX, &var_prefix) &&
-                    netroute.Put(pInInstClass, NEXTHOP, &var_nexthop) &&
-                    netroute.Put(pInInstClass, IFINDEX, &var_ifindex) &&
-                    netroute.Put(pInInstClass, ROUTEMETRIC, &var_metric) &&
-                    netroute.Put(pInInstClass, ROUTEPROTO, &var_protocol) &&
-                    netroute.ExecMethod(pInInstClass, CREATE_ROUTE_METHOD, &ret, false))
-                {
-                    if (ret == 0)
-                    {
-                        rc.restored = true;
-                        LogReport(S_OK, L"Restored the route %ws via %ws on interface %d",
-                                 rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex);
-                    }
-                    else
-                    {
-                        LogReport(S_OK, L"%ws failed for the route %ws via %ws on interface %d with error %d (attempt %d of %d)",
-                                 CREATE_ROUTE_METHOD, rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex, ret,
-                                 attempt, ROUTE_RESTORE_ATTEMPTS);
-                        bAll = false;
-                    }
-                }
-                else
-                {
-                    LogReport(S_OK, L"Failed to restore the route %ws via %ws on interface %d (attempt %d of %d)",
-                             rc.dst_prefix.c_str(), next_hop.c_str(), ifIndex,
-                             attempt, ROUTE_RESTORE_ATTEMPTS);
-                    bAll = false;
-                }
-            }
-
-            if (bAll)
-            {
-                return true;
-            }
-        }
-
-        if (attempt < ROUTE_RESTORE_ATTEMPTS)
-        {
-            LogReport(S_OK, L"Retrying the failed route(s) on interface %d in %lu ms",
-                     ifIndex, ROUTE_RETRY_DELAY_MS);
-            Sleep(ROUTE_RETRY_DELAY_MS);
-        }
-    }
-
-    std::wstring failed;
-
-    for (size_t i = 0; i < cfg.routes.size(); i++)
-    {
-        if (!cfg.routes[i].restored)
-        {
-            if (!failed.empty())
-            {
-                failed += L", ";
-            }
-            failed += cfg.routes[i].dst_prefix;
-        }
-    }
-
-    LogReport(S_OK, L"Routes not restored after %d attempts: %ws",
-             ROUTE_RESTORE_ATTEMPTS, failed.c_str());
-
-    return false;
 }
 
 bool ConfigRead::Run()
@@ -1036,54 +578,8 @@ bool ConfigRead::Run()
                 {
                     LogReport(S_OK, L"Restoring adapter mac=%ws (attempt %d)",
                              mac.c_str(), attempt);
-                    // The interface index only anchors the routes: an
-                    // adapter without routes must still get its IP
-                    // settings applied when the index cannot be read
-                    // (RestoreRoutes ignores the index for an empty
-                    // route list, so 0 is a harmless placeholder)
-                    int ifindex = 0;
-                    if (!adapters[i].routes.empty())
-                    {
-                        ifindex = nac->GetIntProperty(IFINDEX);
-                        if (nac->IsReadFailed())
-                        {
-                            // Binding the routes to a bogus interface index
-                            // and marking the adapter as restored would lose
-                            // its routes for good: leave it unrestored so the
-                            // retry loop above revisits it
-                            LogReport(S_OK, L"Cannot read the interface index "
-                                     L"of mac=%ws, retrying in the next attempt",
-                                     mac.c_str());
-                            break;
-                        }
-                    }
                     if (ApplyAdapterConfig(adapters[i]))
                     {
-                        // Route restoration retries independently of
-                        // the adapter loop above, which only covers the
-                        // adapter not being re-enumerated yet: once the
-                        // adapter is matched, RestoreRoutes re-attempts
-                        // only the routes that are still missing, with
-                        // a short delay between attempts, and reports
-                        // the failed ones per route
-                        RestoreRoutes(adapters[i], ifindex);
-
-                        for (size_t r = 0; r < adapters[i].routes.size(); r++)
-                        {
-                            m_routes_total++;
-                            if (adapters[i].routes[r].restored)
-                            {
-                                m_routes_restored++;
-                            }
-                            else
-                            {
-                                if (!m_failed_routes.empty())
-                                {
-                                    m_failed_routes += L", ";
-                                }
-                                m_failed_routes += adapters[i].routes[r].dst_prefix;
-                            }
-                        }
                         restored.insert(i);
                     }
                     break;
@@ -1103,27 +599,6 @@ bool ConfigRead::Run()
                      RESTORE_MAX_RETRIES);
         }
     }
-
-    // Count routes on adapters that were never matched: their routes
-    // are just as lost, and the summary must reflect them
-    for (size_t i = 0; i < adapters.size(); i++)
-    {
-        if (!restored.count(i))
-        {
-            for (size_t r = 0; r < adapters[i].routes.size(); r++)
-            {
-                m_routes_total++;
-                if (!m_failed_routes.empty())
-                {
-                    m_failed_routes += L", ";
-                }
-                m_failed_routes += adapters[i].routes[r].dst_prefix;
-            }
-        }
-    }
-
-    m_adapters_count = adapters.size();
-    m_restored_count = restored.size();
 
     return true;
 }

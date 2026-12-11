@@ -369,10 +369,7 @@ HRESULT Save(const PCWSTR filename)
         LogReport(S_OK, L"cfg Init failed");
         return E_FAIL;
     }
-    if (!cfg->Run())
-    {
-        LogReport(S_OK, L"%ws configuration capture failed", WFUNCTION);
-    }
+    cfg->Run();
     delete cfg;
     return S_OK;
 }
@@ -382,44 +379,9 @@ HRESULT Restore(const PCWSTR filename)
     ConfigRead* cfg = new ConfigRead(filename);
     if (!cfg->Init(true)) {
         delete cfg;
-        return S_OK;  // best effort — missing file is not an error
+        return E_FAIL;
     }
-    if (cfg->Run())
-    {
-        if (cfg->RestoredCount() == cfg->AdapterCount() &&
-            cfg->RoutesRestoredCount() == cfg->RoutesTotalCount() &&
-            !cfg->IpConfigFailed())
-        {
-            LogReport(S_OK, L"%ws restored the settings from %ws "
-                     L"(%d of %d adapter(s) matched)", WFUNCTION, filename,
-                     (int)cfg->RestoredCount(), (int)cfg->AdapterCount());
-        }
-        else
-        {
-            // The tail names what did not make it back: the missing
-            // routes and the IP settings that failed to reapply -
-            // unlike the counts, which only count matched adapters
-            std::wstring failed;
-            if (cfg->RoutesRestoredCount() < cfg->RoutesTotalCount())
-            {
-                failed = L", routes not restored: " + cfg->FailedRoutes();
-            }
-            if (cfg->IpConfigFailed())
-            {
-                failed += L", the IP configuration failed on one or more adapter(s)";
-            }
-            LogReport(S_OK, L"%ws partially restored the settings from %ws "
-                     L"(%d of %d adapter(s) matched, %d of %d route(s)%ws)",
-                     WFUNCTION, filename,
-                     (int)cfg->RestoredCount(), (int)cfg->AdapterCount(),
-                     (int)cfg->RoutesRestoredCount(), (int)cfg->RoutesTotalCount(),
-                     failed.c_str());
-        }
-    }
-    else
-    {
-        LogReport(S_OK, L"%ws cannot use %ws", WFUNCTION, filename);
-    }
+    cfg->Run();
     delete cfg;
     return S_OK;
 }
