@@ -27,16 +27,20 @@
                  this package.
                  (The in-place hop classification no longer constrains
                  this: it reads the capability marker the related
-                 product left under the NetKVM feature, so it is
+                 product left in the always-installed root feature plus
+                 that product's network-feature state, so it is
                  version-free - were same-version removal ever enabled,
-                 a marker-bearing related product would still classify
-                 as an in-place hop, with no version-range authoring to
-                 re-check for overlap with that change.)
-                 VIO_INPLACE_HOP is set by the CA_SetVioInPlaceHop
+                 a related product that is both marker-bearing and
+                 network-featured would still classify as an in-place
+                 hop, with no version-range authoring to re-check for
+                 overlap with that change.)
+                 VIO_INPLACE_HOP is set by the CA_DeriveInPlaceHop
                  custom action (properties.wxs defines it,
                  installSequence.wxs sequences it after AppSearch) when
                  the marker search finds the capability marker of the
-                 related product being removed: its uninstall keeps the
+                 related product being removed AND MsiQueryFeatureState
+                 proves that product installed its
+                 FE_network_driver feature: its uninstall keeps the
                  devices and skips the configuration save, so the
                  installing product must not run its configuration
                  restore (installSequence.wxs) and must keep the

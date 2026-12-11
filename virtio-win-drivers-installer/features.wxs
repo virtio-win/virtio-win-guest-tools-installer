@@ -3,6 +3,53 @@
 <?include constants.wxi ?>
     <Fragment>
         <Property Id="FeatureProperty" Value="1" />
+        <!-- RHEL-317640: the mandatory root feature. In-place capability
+             is a PROPERTY of the product, not of any one driver feature,
+             so the capability marker must be written by a component that
+             no feature selection can drop: this feature is not shown in
+             the UI (Display='hidden') and cannot be set absent
+             (AllowAbsent='no'), so every install of this product writes
+             the marker whatever else the feature tree does - including
+             installs that deselect the Network feature entirely, which
+             under the old NetKVM-feature-scoped marker left no marker at
+             all while the product still kept the devices on an upgrade
+             (its uninstall gate is feature-independent), degrading the
+             next product's classification into a stale-restore field
+             hop. The classification no longer reads the marker alone:
+             the immediate DeriveInPlaceHop custom action
+             (CustomAction.cpp) additionally proves, via
+             MsiQueryFeatureState against every related ProductCode,
+             that the removed product actually installed its network
+             driver feature - so this marker only ever answers "was the
+             product capable", never "did it ship a network stack". -->
+        <Feature Id='FE_core_product' Title='Core product components'
+                Level='1' Display='hidden' AllowAbsent='no'
+                Description='Product-level components installed by every setup, independent of feature selection.'>
+                <ComponentGroupRef Id='CMPG_core_product' />
+        </Feature>
+        <ComponentGroup Id="CMPG_core_product" Directory="INSTALLERDIR">
+            <!-- The marker itself. Version-free and stream-generic: the
+                 value must mean the same thing across product
+                 generations and upstream/downstream streams, so it may
+                 not embed ProductVersion or any other per-build token
+                 (Guid='*' derives the component GUID from this key
+                 path, which never changes; the component GUID therefore
+                 differs from the old NetKVM-scoped one - the value name
+                 moved with it, and the RegistrySearch in properties.wxs
+                 is the only reader). Always installed via the feature
+                 above, never removable through the UI. -->
+            <Component Id="CMP_inplace_capability"
+            Guid='*'>
+            <RegistryValue Id="Registry_InPlaceCapable"
+                KeyPath="yes"
+                Action="write"
+                Root="HKLM"
+                Key="SOFTWARE\RedHat\Virtio-Win"
+                Name="InPlaceCapable"
+                Value="1"
+                Type="integer" />
+            </Component>
+        </ComponentGroup>
         <Feature Id='FE_balloon_driver' Title='Balloon' Level='1'
                 Description='Virtio-balloon is used to control the amount of memory a virtual machine actually accesses. It offers improved memory overcommitment.'>
                 <ComponentGroupRef Id='CMPG_balloon_driver' />

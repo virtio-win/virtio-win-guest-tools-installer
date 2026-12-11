@@ -78,11 +78,16 @@
         <Property Id="VIOCONFFILENAME" Value="viocfg.cfg" />
         <!-- AppSearch resolves this from the in-place capability marker
              the related product left under HKLM (written by the
-             CMP_netkvm_inplace_capability component under the NetKVM
-             feature, Drivers/NetKVM/netkvm.wxs): the value exists
-             exactly when a capable build installed NetKVM, so its
-             presence means the product being removed kept the devices
-             on an upgrade-driven removal. Type="raw" puts the registry
+             CMP_inplace_capability component in the mandatory root
+             feature, features.wxs - a product-level declaration,
+             written by every install whatever features are selected):
+             the value exists exactly when a capable product was
+             installed, so its presence means the product being removed
+             knows how to keep the devices on an upgrade-driven removal.
+             It does NOT mean the removed product installed a network
+             stack - the derivation custom action below establishes
+             that half from the old product's feature states.
+             Type="raw" puts the registry
              value into the property; only the VALUE'S EXISTENCE is
              meaningful (the CA below keys on "not empty"), never its
              content. No Bitness attribute: the marker is written and
@@ -94,33 +99,37 @@
              force its view, pinning one here would break exactly the
              same-arch write/read pairing the marker depends on. -->
         <Property Id="VIO_INPLACE_CAPABLE" Secure="yes">
-            <RegistrySearch Id="NetInPlaceCapableSearch"
+            <RegistrySearch Id="InPlaceCapableSearch"
                 Root="HKLM"
                 Key="SOFTWARE\RedHat\Virtio-Win"
-                Name="NetInPlaceCapable"
+                Name="InPlaceCapable"
                 Type="raw" />
         </Property>
-        <!-- Set, during an upgrade, from the marker search above:
-             VIO_INPLACE_HOP is the one property the rest of the package
-             consumes (the sequence conditions of the restore pair and
+        <!-- Set, during an upgrade, from the marker search above plus
+             the related products' feature states: VIO_INPLACE_HOP is
+             the one property the rest of the package consumes (the
+             sequence conditions of the restore pair and
              the rollback twin below, and the immediate ProcessPackages
              keep-bit decision). It is SET - not merely defaulted - only
-             when BOTH hold: the removed product left the marker
-             (VIO_INPLACE_CAPABLE, AppSearch at sequence 50) and a
-             related product is being removed at all
-             (WIX_UPGRADE_DETECTED, set by FindRelatedProducts from the
-             MajorUpgrade row at sequence 25, before AppSearch). The
-             type-51 assignment runs right after AppSearch
-             (installSequence.wxs) while the old product - and with it
-             the marker - is still fully installed
-             (RemoveExistingProducts removes it much later, at 1501),
-             so the search never races the removal. Type 51 like
-             CA_ScheduleReboot below: Source is the property, Target is
-             the literal Value. -->
+             when ALL hold: the removed product left the marker
+             (VIO_INPLACE_CAPABLE, AppSearch at sequence 50), a related
+             product is being removed at all (WIX_UPGRADE_DETECTED, set
+             by FindRelatedProducts from the MajorUpgrade row at
+             sequence 25, before AppSearch), and at least one ProductCode
+             in that list reports the network driver feature installed -
+             MsiQueryFeatureState must answer LOCAL or SOURCE - so the
+             product being removed actually managed the driver whose
+             devices it kept. The immediate custom action runs right
+             after AppSearch (installSequence.wxs) while the old product
+             - and with it both the marker and its feature states - is
+             still fully installed (RemoveExistingProducts removes it
+             much later, at 1501), so neither input races the removal.
+             A DLL-backed action rather than a type-51 row: the verdict
+             needs Win32 API access a property assignment cannot give. -->
         <CustomAction
-            Id="CA_SetVioInPlaceHop"
-            Property="VIO_INPLACE_HOP"
-            Value="1"
+            Id="CA_DeriveInPlaceHop"
+            BinaryRef="ConfManagementDll"
+            DllEntry="DeriveInPlaceHop"
             Execute="immediate" />
         <!-- Read by the sequence conditions of the restore pair below
              and by the immediate ProcessPackages. Secure: both marker

@@ -866,8 +866,9 @@ bool DevDriver::UnInstall(bool bKeepDevices)
         // uninstall keeps its record.
         //
         // The rollback twins thread the same decision: when the related
-        // product being removed is itself in-place-capable
-        // (VIO_INPLACE_HOP), ProcessPackages also ORs this bit into the
+        // product being removed is itself in-place-capable AND actually
+        // installed its network driver feature (VIO_INPLACE_HOP, the
+        // DeriveInPlaceHop verdict), ProcessPackages also ORs this bit into the
         // install CustomActionData, so RollbackInstall - which runs
         // UninstallPackages on a rolled-back install - keeps the devices
         // here as well, and the old product's RollbackUninstall re-binds

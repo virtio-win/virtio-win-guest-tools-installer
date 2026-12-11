@@ -6,3 +6,4 @@ EXPORTS
     UninstallPackages
     SaveSettings
     RestoreSettings
+    DeriveInPlaceHop

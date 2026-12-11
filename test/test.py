@@ -134,11 +134,11 @@ def test_capability_marker_search_row(get_msis):
     registry view.
     """
     expected_rows = {
-        "x64": ["2", r"SOFTWARE\RedHat\Virtio-Win", "NetInPlaceCapable", "18"],
-        "x86": ["2", r"SOFTWARE\RedHat\Virtio-Win", "NetInPlaceCapable", "2"],
+        "x64": ["2", r"SOFTWARE\RedHat\Virtio-Win", "InPlaceCapable", "18"],
+        "x86": ["2", r"SOFTWARE\RedHat\Virtio-Win", "InPlaceCapable", "2"],
     }
     for msi in get_msis:
-        row = msi.get_table("RegLocator").get_row("NetInPlaceCapableSearch")
+        row = msi.get_table("RegLocator").get_row("InPlaceCapableSearch")
         assert row == expected_rows[msi.get_arch()], (
             "the capability marker search row is %r, expected %r (arch %s)"
             % (row, expected_rows[msi.get_arch()], msi.get_arch())
@@ -168,39 +168,113 @@ def test_capability_marker_registry_row(get_msis):
     _generic_msi_value_test(get_msis, "Registry", expected_values)
 
 
-def test_netkvm_feature_carries_marker(get_msis):
+def test_marker_lives_in_mandatory_core_feature(get_msis):
     """
-    The marker component lives under the NetKVM feature: marker
-    existence means 'a capable build INSTALLED NETKVM', so a product
-    whose NetKVM feature was never installed must leave no marker and
-    never classify as an in-place hop. A move to another feature (or a
-    feature-less component group) silently changes that meaning.
+    The marker component is a product-level declaration: it rides the
+    hidden, cannot-be-set-absent root feature (FE_core_product), so
+    every install writes it whatever the feature selection is - and it
+    must NOT be a member of the NetKVM feature, whose absence under
+    the old design silently dropped capability. The component is
+    pinned to the core feature and nowhere else; the feature row is
+    pinned to hidden and install level 1, and to the
+    UI-disallow-absent attribute - any of those regressing makes 'the
+    marker is always written' false again.
+
+    The hidden pin is the compiled value 0, not 2: in this WiX 6
+    pipeline 'hidden' compiles to Feature.Display = 0, which the MSI
+    Feature-table semantics define as "not displayed", while values
+    >= 2 are display-order positions (the ordinary features of this
+    package carry 2, 4, 6, ...). Verified two ways against the
+    round-31 final114 build: the built table shows FE_core_product at
+    Display 0 with every sibling on an order value, and a standalone
+    micro-package built by the round-31 builder confirmed the WiX 6
+    hidden->0 mapping in isolation. A pin against '2' - the
+    collapsed-visible number - would false-fail this tree forever and
+    read as a demand to make the feature VISIBLE.
     """
     for msi in get_msis:
         rows = [tuple(r) for r in _get_raw_table_rows(msi, "FeatureComponents")]
-        assert ("FE_network_driver", "CMP_netkvm_inplace_capability") in rows, (
+        marker_rows = [r for r in rows if r[1] == "CMP_inplace_capability"]
+        assert ("FE_core_product", "CMP_inplace_capability") in rows, (
             "the in-place capability marker component is not a member of "
-            "the NetKVM feature (FE_network_driver): %s" % msi.msi_file
+            "the mandatory core feature (FE_core_product): %s" % msi.msi_file
+        )
+        assert ("FE_network_driver", "CMP_inplace_capability") not in rows, (
+            "the marker component is back under the NetKVM feature - its "
+            "existence must not depend on any driver feature: %s" % msi.msi_file
+        )
+        assert len(marker_rows) == 1, (
+            "the marker component is a member of more than one feature: %s"
+            % [r for r in marker_rows]
+        )
+        # The derivation CA hardcodes L"FE_network_driver" as the feature
+        # it asks MsiQueryFeatureState about (CustomAction.cpp) - the one
+        # load-bearing constant that lives across artifacts. If a feature
+        # rename ever removes this row, every upgrade silently fail-closes
+        # to the field verdict forever (the query answers UNKNOWN), so the
+        # row's existence is pinned here in the same test that pins the
+        # marker's placement.
+        assert msi.get_table("Feature").get_row("FE_network_driver") is not None, (
+            "the FE_network_driver feature row vanished - DeriveInPlaceHop's "
+            "hardcoded MsiQueryFeatureState target no longer exists: %s"
+            % msi.msi_file
+        )
+        feature_row = msi.get_table("Feature").get_row("FE_core_product")
+        display = feature_row[3]
+        level = feature_row[4]
+        attributes = feature_row[6]
+        assert display == "0", (
+            "FE_core_product is displayed in the feature tree (Display %r) "
+            "- a displayed feature invites deselection; WiX 'hidden' "
+            "compiles to 0 (not displayed) in this pipeline, and the "
+            "marker must be written by something the user cannot see "
+            "or uncheck" % display
+        )
+        assert level == "1", (
+            "FE_core_product install level is %r, expected '1' (install by "
+            "default)" % level
+        )
+        assert int(attributes) & 16 == 16, (
+            "FE_core_product Feature attributes = %s - the "
+            "msidbFeatureAttributesUIDisallowAbsent bit (16) is missing, "
+            "so a UI could set the feature absent" % attributes
         )
 
 
 def test_inplace_hop_custom_action_row(get_msis):
     """
-    CA_SetVioInPlaceHop is the type-51 property assignment that turns the
-    marker search result into the VIO_INPLACE_HOP verdict. WiX compiles
-    Property/Value custom actions to Source=property, Target=value (the
-    CA_ScheduleReboot shape); any other Source/Target means the action
-    sets something else than the hop property.
+    CA_DeriveInPlaceHop is the immediate DLL custom action that turns
+    the marker search result PLUS the related products' feature states
+    into the VIO_INPLACE_HOP verdict: Type 1 (in-script DLL call) from
+    the ConfManagementDll binary, entry point DeriveInPlaceHop. And
+    the type-51 property-assignment mechanism is DEAD: no action of
+    that type may set VIO_INPLACE_HOP any more, whether under the old
+    name or a renamed one - a resurrected type-51 row would silently
+    drop the MsiQueryFeatureState half of the classification.
     """
     _, expected_values = msi_values.get_expected_inplace_hop_custom_action()
     _generic_msi_value_test(get_msis, "CustomAction", expected_values)
+    for msi in get_msis:
+        ca_table = msi.get_table("CustomAction")
+        assert "CA_SetVioInPlaceHop" not in ca_table.rows, (
+            "the type-51 CA_SetVioInPlaceHop row still exists in %s - the "
+            "classification must go through the derivation action" % msi.msi_file
+        )
+        for action, row in ca_table.rows.items():
+            assert not (row[0] == "51" and row[1] == "VIO_INPLACE_HOP"), (
+                "custom action '%s' is a type-51 assignment of "
+                "VIO_INPLACE_HOP - the verdict must be derived "
+                "(CA_DeriveInPlaceHop), not assigned" % action
+            )
 
 
 def test_inplace_hop_sequence_row(get_msis):
     """
     The hop classifier must run AFTER AppSearch resolves the old
     product's marker (AppSearch reads it while the related product is
-    still installed; FindRelatedProducts, earlier still, sets
+    still installed, so its feature states are still queryable for the
+    in-CA MsiQueryFeatureState half of the derivation;
+    FindRelatedProducts, earlier still, sets
     WIX_UPGRADE_DETECTED for the condition) and BEFORE the actions whose
     conditions read the verdict - RemoveExistingProducts at one end and
     ProcessDriverPackages at the other. The condition is pinned verbatim:
@@ -209,9 +283,9 @@ def test_inplace_hop_sequence_row(get_msis):
     expected_condition = "VIO_INPLACE_CAPABLE AND WIX_UPGRADE_DETECTED"
     for msi in get_msis:
         seq = msi.get_table("InstallExecuteSequence")
-        ca_row = seq.get_row("CA_SetVioInPlaceHop")
+        ca_row = seq.get_row("CA_DeriveInPlaceHop")
         assert expected_condition in ca_row, (
-            "CA_SetVioInPlaceHop condition is not the verbatim marker + "
+            "CA_DeriveInPlaceHop condition is not the verbatim marker + "
             "upgrade gate: %s" % ca_row
         )
         ca_seq = int(ca_row[-1])
@@ -220,20 +294,21 @@ def test_inplace_hop_sequence_row(get_msis):
         rep_seq = int(seq.get_row("RemoveExistingProducts")[-1])
         pdp_seq = int(seq.get_row("ProcessDriverPackages")[-1])
         assert frp_seq < ca_seq, (
-            "CA_SetVioInPlaceHop runs before FindRelatedProducts: "
+            "CA_DeriveInPlaceHop runs before FindRelatedProducts: "
             "WIX_UPGRADE_DETECTED cannot be set yet, and the condition "
             "would never fire"
         )
         assert appsearch_seq < ca_seq, (
-            "CA_SetVioInPlaceHop runs before AppSearch: the marker cannot "
+            "CA_DeriveInPlaceHop runs before AppSearch: the marker cannot "
             "be resolved yet"
         )
         assert ca_seq < rep_seq, (
-            "CA_SetVioInPlaceHop runs after RemoveExistingProducts: the "
-            "old product (and its marker) may already be gone"
+            "CA_DeriveInPlaceHop runs after RemoveExistingProducts: the "
+            "old product (and with it the queryable feature states) may "
+            "already be gone"
         )
         assert ca_seq < pdp_seq, (
-            "CA_SetVioInPlaceHop runs after ProcessDriverPackages: the "
+            "CA_DeriveInPlaceHop runs after ProcessDriverPackages: the "
             "keep-devices decision cannot read the verdict"
         )
 

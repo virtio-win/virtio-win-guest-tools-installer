@@ -15,12 +15,14 @@
     <VirtioWinDriversPath Condition=" '$(VirtioWinDriversPath)' == '' ">C:\virtio-win-drivers</VirtioWinDriversPath>
     <!--
       The in-place hop classification needs no version parameter: the
-      related product either left the NetInPlaceCapable registry marker
-      (Drivers/NetKVM/netkvm.wxs, resolved by AppSearch into
+      related product either left the InPlaceCapable registry marker
+      (features.wxs, resolved by AppSearch into
       VIO_INPLACE_CAPABLE and folded into VIO_INPLACE_HOP by the
-      CA_SetVioInPlaceHop custom action) or it did not - every capable
-      build writes the marker, so no threshold has to be tracked against
-      anyone's versioning schema.
+      CA_DeriveInPlaceHop custom action together with an
+      MsiQueryFeatureState check of the related product's network
+      feature) or it did not - every capable build writes the marker
+      through its always-installed root feature, so no threshold has to
+      be tracked against anyone's versioning schema.
     -->
     <DefineConstants>Version=$(InstallerVersion);virtio_path=$(VirtioWinDriversPath)</DefineConstants>
   </PropertyGroup>
