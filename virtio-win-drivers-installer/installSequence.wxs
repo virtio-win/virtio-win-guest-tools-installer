@@ -136,6 +136,34 @@
                  hook design documents. -->
             <Custom Action='CA_ConfigHookRollbackRestore' After='RemoveFiles' Condition="(WIX_UPGRADE_DETECTED OR VIO_CONFIG_HOOK_CONSUME) AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
             <Custom Action='CA_SetVioConfigHookRollbackArms' Before='CA_ConfigHookRollbackRestore' />
+            <!-- The LATE rollback twin, the second pass of the same
+                 re-apply: scheduled immediately after
+                 RemoveExistingProducts so that in the rollback playback
+                 - which walks the execution sequence backwards - it runs
+                 near the END, after everything the new session scripted
+                 has been unwound (the driver rollbacks re-creating the
+                 adapter landscape, the file rollbacks, and any REP-era
+                 undo the engine replays).  The first twin above already
+                 re-applied earlier in the playback against whatever
+                 existed at that moment; this pass re-applies once the
+                 devices have had every chance to settle.  The restore
+                 script is check-then-set, MAC-keyed idempotent - proven
+                 by the field-hop double-apply runs - so the second pass
+                 is harmless when the first already succeeded ("already
+                 correct" everywhere) and is the one that lands when the
+                 adapters were recreated after the first twin's slot.
+                 Both twins consume identical arm data, so an unarmed
+                 backup stays silent in both passes.
+                 The position is deliberately OUTSIDE the
+                 InstallInitialize..RemoveExistingProducts window
+                 (in-script actions there are fatal, MSI error 2613):
+                 AFTER FindRelatedProducts/RemoveExistingProducts is the
+                 deepest legal playback position, and the arm row for
+                 this twin still runs after the capture (which is
+                 scheduled before RemoveExistingProducts), so the armed
+                 verdict is settled by then. -->
+            <Custom Action='CA_ConfigHookRollbackRestoreLate' After='RemoveExistingProducts' Condition="(WIX_UPGRADE_DETECTED OR VIO_CONFIG_HOOK_CONSUME) AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
+            <Custom Action='CA_SetVioConfigHookRollbackArmsLate' Before='CA_ConfigHookRollbackRestoreLate' />
             <Custom Action='CA_ScheduleReboot' After='InstallFinalize' Condition='REMOVE&lt;&gt;"ALL" AND REINSTALL&lt;&gt;"" AND REINSTALLMODE&lt;&gt;""' />
         </InstallExecuteSequence>
     </Fragment>
