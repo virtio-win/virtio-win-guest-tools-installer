@@ -22,11 +22,16 @@
       1. the connection name (Rename-NetAdapter)
       2. the NIC binding states (Set-NetAdapterBinding)
       3. the static IP addresses (check-then-set per address; the
-         interface's DHCP mode is restored with them - a backup that
-         recorded DHCP disabled switches the interface to static, a
-         backup that recorded DHCP enabled alongside manual addresses
-         keeps DHCP)
-      4. the default gateway(s) with metrics and the interface metric
+         interface's DHCP mode is reconciled independently of the
+         address list - a backup that recorded DHCP disabled switches
+         the interface to static, a backup that recorded DHCP enabled
+         keeps DHCP - and after any address write the saved mode is
+         re-established and verified, because New-NetIPAddress itself
+         silently disables DHCP)
+      4. the default gateway(s) with metrics and store (an active-only
+         gateway restores through -PolicyStore ActiveStore, a
+         persistent one through the no-PolicyStore default), and the
+         interface metric
       5. the manually configured DNS servers, the DNS registration
          flag (RegisterThisConnectionsAddress) and the NetBIOS option
       6. the manually added routes - each into the store it was
@@ -224,9 +229,16 @@ function Get-NetkvmAdapters {
 }
 
 function Get-PersistentRouteKeys {
-    # The persistent-store view of the route table (machine-global), for
-    # verifying that a saved persistent route really landed in - or
-    # already sits in - the persistent store.  A failure here is fatal:
+    # The persistent-store view of the route table, for verifying that a
+    # saved persistent route really landed in - or already sits in - the
+    # persistent store.  The keys are INTERFACE-SCOPED: InterfaceIndex +
+    # (DestinationPrefix, NextHop).  A machine-wide (prefix, next hop)
+    # key would let another adapter's persistent route to the same
+    # prefix satisfy the persistence check for THIS adapter's active-only
+    # copy - the ALREADY verdict would then leave the target's route out
+    # of the persistent store it was captured from, and it would
+    # silently vanish after the next reboot.  The store of a route is a
+    # property of the adapter that carries it.  A failure here is fatal:
     # without the store view every store-fidelity check would be a guess.
     try {
         $persistent = Get-NetRoute -PolicyStore PersistentStore -ErrorAction Stop
@@ -237,7 +249,8 @@ function Get-PersistentRouteKeys {
     foreach ($route in @($persistent)) {
         $prefix = "$($route.DestinationPrefix)"
         if ($prefix) {
-            $keys[(ConvertTo-RouteKey -Prefix $prefix -NextHop "$($route.NextHop)")] = $true
+            $keys[("$([int]$route.InterfaceIndex)|" +
+                (ConvertTo-RouteKey -Prefix $prefix -NextHop "$($route.NextHop)"))] = $true
         }
     }
     return $keys
@@ -350,10 +363,18 @@ function Test-BackupShape {
                 if ($problem) { Fail-Restore "$where ($mac): '$family.$($check[0])' is not $problem - not a valid Export-NetConfig.ps1 v1 backup." }
             }
             if ($familyObject.Present) {
-                foreach ($check in @(@('InterfaceMetric', 'number'))) {
-                    $problem = Test-BackupValue -Value $familyObject.($check[0]) -Kind $check[1]
-                    if ($problem) { Fail-Restore "$where ($mac): '$family.$($check[0])' is not $problem - not a valid Export-NetConfig.ps1 v1 backup." }
-                }
+                # InterfaceMetric is validated with a DIRECT call, not
+                # through a single-pair loop: '@(@('InterfaceMetric',
+                # 'number'))' is not a one-element list of pairs -
+                # PowerShell flattens the lone nested array, the loop
+                # then iterates the two STRINGS, and Test-BackupValue
+                # receives -Kind 'n' and 'u' (the two strings' second
+                # characters), kinds that validate nothing.  The
+                # multi-pair loops above are correct precisely because
+                # their arrays do NOT collapse; a lone pair must be
+                # spelled out.
+                $problem = Test-BackupValue -Value $familyObject.InterfaceMetric -Kind 'number'
+                if ($problem) { Fail-Restore "$where ($mac): '$family.InterfaceMetric' is not $problem - not a valid Export-NetConfig.ps1 v1 backup." }
             }
 
             $addressList = ConvertTo-List -Value $familyObject.StaticAddresses
@@ -384,6 +405,16 @@ function Test-BackupShape {
                 foreach ($check in @(@('NextHop', 'next-hop'), @('RouteMetric', 'number'), @('Protocol', 'string'))) {
                     $problem = Test-BackupValue -Value $gateway.($check[0]) -Kind $check[1]
                     if ($problem) { Fail-Restore "$where ($mac) carries a $family gateway record whose '$($check[0])' is not $problem - not a valid Export-NetConfig.ps1 v1 backup." }
+                }
+                # Store is OPTIONAL on a gateway record: backups written
+                # before the per-store gateway fidelity carry no field,
+                # and their restore keeps the pre-fix creation semantics
+                # (the persistent, no-PolicyStore default).  A PRESENT
+                # Store is validated exactly like a route record's.
+                $gatewayStoreProperty = $gateway.PSObject.Properties['Store']
+                if ($null -ne $gatewayStoreProperty) {
+                    $problem = Test-BackupValue -Value $gatewayStoreProperty.Value -Kind 'store'
+                    if ($problem) { Fail-Restore "$where ($mac) carries a $family gateway record whose 'Store' is not $problem - not a valid Export-NetConfig.ps1 v1 backup." }
                 }
             }
 
@@ -480,23 +511,20 @@ function Restore-StaticAddresses {
     if (-not $Saved.$AddressFamily.Present) {
         return    # nothing was saved for this family (IPv6 absent)
     }
-    $savedAddresses = ConvertTo-List -Value $Saved.$AddressFamily.StaticAddresses
-    if ($savedAddresses.Count -eq 0) {
-        # An empty static list means the adapter had no static addresses
-        # of this family (DHCP or automatic) - left untouched; DHCP
-        # self-heals across the churn.
-        Add-Result 'ALREADY' "$scopeBase addresses" 'no static addresses in the backup - left untouched'
-        return
-    }
 
-    # IPv4 only: the interface's DHCP mode is restored alongside the
-    # addresses, from the flag the backup recorded.  A purely static
-    # interface is switched to static - disabling DHCP also drops a
-    # DHCP-learned address, which would otherwise coexist with the
-    # restored static one.  The unusual mixed case (DHCP enabled
-    # ALONGSIDE manual addresses, constructible with New-NetIPAddress)
-    # keeps DHCP, exactly as it was captured - including re-enabling it
-    # on an interface that came up static.
+    # IPv4 only: the interface's DHCP mode is reconciled FIRST and
+    # INDEPENDENTLY of the manual-address list, from the flag the
+    # backup recorded.  The list and the mode are separate facts: a
+    # backup can legitimately record a present IPv4 interface with DHCP
+    # disabled and NO manual address at all, and skipping the mode
+    # reconciliation for that shape would leave a recreated NIC on DHCP
+    # at exit 0 - the backed-up mode silently not restored.
+    # A purely static interface is switched to static - disabling DHCP
+    # also drops a DHCP-learned address, which would otherwise coexist
+    # with the restored static one.  The unusual mixed case (DHCP
+    # enabled ALONGSIDE manual addresses, constructible with
+    # New-NetIPAddress) keeps DHCP, exactly as it was captured -
+    # including re-enabling it on an interface that came up static.
     if ($AddressFamily -eq 'IPv4') {
         try {
             $ipInterfaceArray = ConvertTo-Array -Value (Invoke-CimRead -Query {
@@ -507,10 +535,10 @@ function Restore-StaticAddresses {
                 Add-Result 'FAIL' "$scopeBase mode" "expected one IPv4 IP interface, got $($ipInterfaceArray.Count)"
             } elseif ($savedDhcp -eq 'Enabled') {
                 if ("$($ipInterfaceArray[0].Dhcp)" -eq 'Enabled') {
-                    Add-Result 'ALREADY' "$scopeBase mode" 'DHCP enabled, as in the backup (manual addresses alongside)'
+                    Add-Result 'ALREADY' "$scopeBase mode" 'DHCP enabled, as in the backup'
                 } else {
                     Set-NetIPInterface -InterfaceIndex $if -AddressFamily 'IPv4' -Dhcp Enabled -ErrorAction Stop
-                    Add-Result 'OK' "$scopeBase mode" 'DHCP re-enabled (the backup had DHCP enabled alongside the static addresses)'
+                    Add-Result 'OK' "$scopeBase mode" 'DHCP re-enabled (the backup had DHCP enabled)'
                 }
             } elseif ("$($ipInterfaceArray[0].Dhcp)" -ne 'Disabled') {
                 Set-NetIPInterface -InterfaceIndex $if -AddressFamily 'IPv4' -Dhcp Disabled -ErrorAction Stop
@@ -523,6 +551,18 @@ function Restore-StaticAddresses {
         }
     }
 
+    $savedAddresses = ConvertTo-List -Value $Saved.$AddressFamily.StaticAddresses
+    if ($savedAddresses.Count -eq 0) {
+        # An empty static list means the adapter had no static addresses
+        # of this family (DHCP or automatic) - the addresses are left
+        # untouched; DHCP self-heals across the churn and the MODE was
+        # reconciled above.  (Only the mode is a saved fact here; no
+        # manual address exists to restore.)
+        Add-Result 'ALREADY' "$scopeBase addresses" 'no static addresses in the backup - left untouched'
+        return
+    }
+
+    $written = @()
     foreach ($address in $savedAddresses) {
         $ip = "$($address.IPAddress)"
         $scope = "$scopeBase address $ip"
@@ -543,9 +583,68 @@ function Restore-StaticAddresses {
                 $currentArray | Remove-NetIPAddress -Confirm:$false -ErrorAction Stop
             }
             New-NetIPAddress -InterfaceIndex $if -IPAddress $ip -PrefixLength $prefixLength -ErrorAction Stop | Out-Null
+            $written += [PSCustomObject]@{ IPAddress = $ip; PrefixLength = $prefixLength }
             Add-Result 'OK' $scope "restored with prefix /$prefixLength"
         } catch {
             Add-Result 'FAIL' $scope "restoring the address failed: $($_.Exception.Message)"
+        }
+    }
+
+    # New-NetIPAddress has a documented side effect: adding a static
+    # address DISABLES DHCP on the interface it applies to.  Without
+    # this re-check a mixed backup (DHCP enabled alongside manual
+    # addresses) would exit with the freshly restored address AND the
+    # DHCP mode silently off - the only divergence between the
+    # backup and the machine, invisible in every summary up to now.
+    # Whenever an address was newly written, the saved mode is
+    # re-established and VERIFIED, and the written addresses are
+    # verified to have survived their own writes (an address whose
+    # restore already FAILED is not re-reported here - its failure is
+    # carried once by the loop above and once by the summary).  A
+    # steady-state run (everything already correct, nothing written)
+    # never enters this block, so its summary counts are unchanged.
+    if ($written.Count -gt 0) {
+        $scope = "$scopeBase post-write verification"
+        try {
+            $postModeArray = ConvertTo-Array -Value (Invoke-CimRead -Query {
+                Get-NetIPInterface -InterfaceIndex $if -AddressFamily $AddressFamily -ErrorAction Stop
+            })
+            if ($postModeArray.Count -ne 1) {
+                Add-Result 'FAIL' "$scopeBase mode" "expected one $AddressFamily IP interface after the address writes, got $($postModeArray.Count)"
+            } else {
+                if ($AddressFamily -eq 'IPv4') {
+                    $modeWanted = "$($Saved.IPv4.Dhcp)"
+                    $modeNow = "$($postModeArray[0].Dhcp)"
+                    if ($modeNow -ne $modeWanted) {
+                        # New-NetIPAddress flipped the mode away from the
+                        # backed-up one - put it back and re-read.
+                        Set-NetIPInterface -InterfaceIndex $if -AddressFamily $AddressFamily -Dhcp $modeWanted -ErrorAction Stop
+                        $verifyArray = ConvertTo-Array -Value (Invoke-CimRead -Query {
+                            Get-NetIPInterface -InterfaceIndex $if -AddressFamily $AddressFamily -ErrorAction Stop
+                        })
+                        if ($verifyArray.Count -ne 1 -or "$($verifyArray[0].Dhcp)" -ne $modeWanted) {
+                            Add-Result 'FAIL' "$scopeBase mode" "could not re-establish the saved DHCP mode '$modeWanted' after the address writes (New-NetIPAddress had left it '$modeNow')"
+                        } else {
+                            Add-Result 'OK' "$scopeBase mode" "re-established DHCP '$modeWanted' after the address writes (New-NetIPAddress had left it '$modeNow')"
+                        }
+                    }
+                }
+                # The written addresses must still be there with their
+                # saved prefix lengths - a write that did not stick is a
+                # FAIL, not a silent gap.
+                foreach ($writtenAddress in $written) {
+                    $ip = "$($writtenAddress.IPAddress)"
+                    $checkArray = ConvertTo-Array -Value (Invoke-CimRead -Query {
+                        Get-NetIPAddress -InterfaceIndex $if -IPAddress $ip -ErrorAction Stop
+                    })
+                    $kept = @($checkArray | Where-Object { [int]$_.PrefixLength -eq [int]$writtenAddress.PrefixLength })
+                    if ($kept.Count -eq 0) {
+                        Add-Result 'FAIL' "$scopeBase address $ip" "did not survive the address writes (found: $($checkArray.Count) live copies, none at the saved prefix)"
+                    }
+                }
+            }
+        } catch {
+            Add-Result 'FAIL' $scope "post-write verification of the DHCP mode failed: $($_.Exception.Message)"
         }
     }
 }
@@ -576,7 +675,7 @@ function Restore-InterfaceMetric {
 }
 
 function Restore-DefaultGateways {
-    param($Saved, $Current, [string]$AddressFamily)
+    param($Saved, $Current, [string]$AddressFamily, [hashtable]$PersistentKeys)
     if (-not $Saved.$AddressFamily.Present) { return }
     $if = [int]$Current.ifIndex
     $scopeBase = "$($Saved.MacAddress) $AddressFamily"
@@ -600,13 +699,18 @@ function Restore-DefaultGateways {
         return
     }
 
-    # Read the current default routes of this family once.  Creation
-    # without -PolicyStore writes both the active and the persistent
-    # store - a gateway route must survive reboots.  The saved set is
-    # the intended MANUAL set: current manual (NetMgmt) default routes
-    # that are not in it are removed, so the set is replaced whichever
-    # side changed.  Learned routes (DHCP, RA) are the stack's business
-    # and are never removed here.
+    # Read the current default routes of this family once.  Each saved
+    # gateway carries its own STORE: a persistent gateway restores
+    # through New-NetRoute's no-PolicyStore default (the provider
+    # writes both the active and the persistent store - a 'route add
+    # -p' equivalent that must survive reboots), an ACTIVE-ONLY
+    # gateway restores through -PolicyStore ActiveStore and must never
+    # be pinned into the persistent store.  The saved set is the
+    # intended MANUAL set: current manual (NetMgmt) default routes that
+    # are not in it - including a live copy in the WRONG store - are
+    # removed, so the set is replaced whichever side changed.  Learned
+    # routes (DHCP, RA) are the stack's business and are never removed
+    # here.
     try {
         $currentRoutes = ConvertTo-Array -Value (Invoke-CimRead -Query {
             Get-NetRoute -InterfaceIndex $if -DestinationPrefix $defaultPrefix -ErrorAction Stop
@@ -616,9 +720,13 @@ function Restore-DefaultGateways {
         return
     }
 
-    # Normalize each saved gateway: the metric must be a number, and an
+    # Normalize each saved gateway: the metric must be a number, an
     # on-link next-hop spelling (empty / 0.0.0.0 / ::) is canonicalized
-    # for creation exactly like the static-routes step does.
+    # for creation exactly like the static-routes step does, and the
+    # saved Store decides the creation policy.  A MISSING Store field
+    # (a backup written before the per-store gateway fidelity) means
+    # persistent: that is exactly what the pre-fix restore created (the
+    # no-PolicyStore default), so old backups keep their old semantics.
     $onLinkNextHop = '0.0.0.0'
     if ($AddressFamily -eq 'IPv6') { $onLinkNextHop = '::' }
     $toApply = @()
@@ -630,9 +738,11 @@ function Restore-DefaultGateways {
             Add-Result 'FAIL' "$scopeBase gateway $nextHop" "the saved route metric is not a number: $($_.Exception.Message)"
             continue
         }
+        $store = "$($gateway.Store)"
+        if ($store -ne 'Active') { $store = 'Persistent' }
         $createNextHop = $nextHop
         if ($createNextHop -eq '' -or $createNextHop -eq '0.0.0.0' -or $createNextHop -eq '::') { $createNextHop = $onLinkNextHop }
-        $toApply += [PSCustomObject]@{ NextHop = $nextHop; Metric = $metric; CreateNextHop = $createNextHop }
+        $toApply += [PSCustomObject]@{ NextHop = $nextHop; Metric = $metric; CreateNextHop = $createNextHop; Store = $store }
     }
     if ($toApply.Count -eq 0) { return }
 
@@ -640,16 +750,23 @@ function Restore-DefaultGateways {
     foreach ($gateway in $toApply) {
         $match = $false
         foreach ($route in $currentRoutes) {
-            # The match must be a MANUALLY configured route: a learned
-            # default route that happens to coincide with the saved
-            # gateway (same next hop and metric) must not suppress
-            # creating the persistent manual one.
+            # The match must be a MANUALLY configured route IN THE SAVED
+            # STORE: a learned default route that happens to coincide
+            # with the saved gateway must not suppress creating the
+            # manual one, and a persistent live copy does not satisfy a
+            # saved active-only gateway (or the reverse) - the store is
+            # part of the saved state, exactly as for static routes.
             $sameHop = ((ConvertTo-RouteKey -Prefix $defaultPrefix -NextHop "$($route.NextHop)") -eq
                         (ConvertTo-RouteKey -Prefix $defaultPrefix -NextHop $gateway.NextHop))
-            if ($sameHop -and ([int]$route.RouteMetric -eq $gateway.Metric) -and ("$($route.Protocol)" -eq 'NetMgmt')) { $match = $true; break }
+            if (-not $sameHop) { continue }
+            $routeKey = "$if|" + (ConvertTo-RouteKey -Prefix $defaultPrefix -NextHop "$($route.NextHop)")
+            $routeIsPersistent = $PersistentKeys.ContainsKey($routeKey)
+            if (([int]$route.RouteMetric -eq $gateway.Metric) -and
+                ("$($route.Protocol)" -eq 'NetMgmt') -and
+                ($routeIsPersistent -eq ($gateway.Store -eq 'Persistent'))) { $match = $true; break }
         }
         if ($match) {
-            Add-Result 'ALREADY' "$scopeBase gateway $($gateway.NextHop)" "already present with metric $($gateway.Metric)"
+            Add-Result 'ALREADY' "$scopeBase gateway $($gateway.NextHop)" "already present with metric $($gateway.Metric) ($($gateway.Store))"
         } else {
             $missing += $gateway
         }
@@ -658,11 +775,14 @@ function Restore-DefaultGateways {
     $extras = @()
     foreach ($route in $currentRoutes) {
         if ("$($route.Protocol)" -ne 'NetMgmt') { continue }
+        $routeKey = "$if|" + (ConvertTo-RouteKey -Prefix $defaultPrefix -NextHop "$($route.NextHop)")
+        $routeIsPersistent = $PersistentKeys.ContainsKey($routeKey)
         $isSaved = $false
         foreach ($gateway in $toApply) {
             $sameHop = ((ConvertTo-RouteKey -Prefix $defaultPrefix -NextHop "$($route.NextHop)") -eq
                         (ConvertTo-RouteKey -Prefix $defaultPrefix -NextHop $gateway.NextHop))
-            if ($sameHop -and ([int]$route.RouteMetric -eq $gateway.Metric)) { $isSaved = $true; break }
+            if ($sameHop -and ([int]$route.RouteMetric -eq $gateway.Metric) -and
+                ($routeIsPersistent -eq ($gateway.Store -eq 'Persistent'))) { $isSaved = $true; break }
         }
         if (-not $isSaved) { $extras += $route }
     }
@@ -678,8 +798,13 @@ function Restore-DefaultGateways {
     foreach ($gateway in $missing) {
         $scope = "$scopeBase gateway $($gateway.NextHop)"
         try {
-            New-NetRoute -InterfaceIndex $if -DestinationPrefix $defaultPrefix -NextHop $gateway.CreateNextHop -RouteMetric $gateway.Metric -ErrorAction Stop | Out-Null
-            Add-Result 'OK' $scope "restored with metric $($gateway.Metric)"
+            if ($gateway.Store -eq 'Active') {
+                New-NetRoute -InterfaceIndex $if -DestinationPrefix $defaultPrefix -NextHop $gateway.CreateNextHop -RouteMetric $gateway.Metric -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+                Add-Result 'OK' $scope "restored with metric $($gateway.Metric) (active store only)"
+            } else {
+                New-NetRoute -InterfaceIndex $if -DestinationPrefix $defaultPrefix -NextHop $gateway.CreateNextHop -RouteMetric $gateway.Metric -ErrorAction Stop | Out-Null
+                Add-Result 'OK' $scope "restored with metric $($gateway.Metric) (persistent)"
+            }
         } catch {
             Add-Result 'FAIL' $scope "restoring the gateway failed: $($_.Exception.Message)"
         }
@@ -835,7 +960,7 @@ function Restore-StaticRoutes {
             if ($createNextHop -eq '' -or $createNextHop -eq '0.0.0.0' -or $createNextHop -eq '::') {
                 if ($AddressFamily -eq 'IPv6') { $createNextHop = '::' } else { $createNextHop = '0.0.0.0' }
             }
-            $key = ConvertTo-RouteKey -Prefix $prefix -NextHop $nextHop
+            $key = "$if|" + (ConvertTo-RouteKey -Prefix $prefix -NextHop $nextHop)
 
             $currentRoutes = ConvertTo-Array -Value (Invoke-CimRead -Query {
                 Get-NetRoute -InterfaceIndex $if -DestinationPrefix $prefix -ErrorAction Stop
@@ -844,14 +969,22 @@ function Restore-StaticRoutes {
             # same metric.  Variants of the same route with a different
             # metric are replaced; routes with a different next hop are
             # a different route and are left alone.
+            $plainKey = ConvertTo-RouteKey -Prefix $prefix -NextHop $nextHop
             $exact = @($currentRoutes | Where-Object {
-                ((ConvertTo-RouteKey -Prefix "$($_.DestinationPrefix)" -NextHop "$($_.NextHop)") -eq $key) -and
+                ((ConvertTo-RouteKey -Prefix "$($_.DestinationPrefix)" -NextHop "$($_.NextHop)") -eq $plainKey) -and
                 ([int]$_.RouteMetric -eq $metric)
             })
             $variants = @($currentRoutes | Where-Object {
-                ((ConvertTo-RouteKey -Prefix "$($_.DestinationPrefix)" -NextHop "$($_.NextHop)") -eq $key) -and
+                ((ConvertTo-RouteKey -Prefix "$($_.DestinationPrefix)" -NextHop "$($_.NextHop)") -eq $plainKey) -and
                 ([int]$_.RouteMetric -ne $metric)
             })
+            # Interface-scoped persistent membership: another adapter's
+            # persistent route to the same (prefix, next hop) must not
+            # satisfy the persistence check here - that is how a saved
+            # persistent target could take the ALREADY branch against
+            # its own active-only copy and silently lose the route at
+            # the next reboot.  Only a persistent entry of THIS
+            # interface counts.
             $inPersistent = $PersistentKeys.ContainsKey($key)
 
             if ($savedStore -eq 'Persistent') {
@@ -939,8 +1072,8 @@ function Restore-Adapter {
     Restore-StaticAddresses -Saved $Saved -Current $current -AddressFamily 'IPv6'
     Restore-InterfaceMetric  -Saved $Saved -Current $current -AddressFamily 'IPv4'
     Restore-InterfaceMetric  -Saved $Saved -Current $current -AddressFamily 'IPv6'
-    Restore-DefaultGateways  -Saved $Saved -Current $current -AddressFamily 'IPv4'
-    Restore-DefaultGateways  -Saved $Saved -Current $current -AddressFamily 'IPv6'
+    Restore-DefaultGateways  -Saved $Saved -Current $current -AddressFamily 'IPv4' -PersistentKeys $PersistentKeys
+    Restore-DefaultGateways  -Saved $Saved -Current $current -AddressFamily 'IPv6' -PersistentKeys $PersistentKeys
     Restore-DnsServers       -Saved $Saved -Current $current
     Restore-DnsRegistration  -Saved $Saved -Current $current
     Restore-NetBiosOption    -Saved $Saved -Current $current
