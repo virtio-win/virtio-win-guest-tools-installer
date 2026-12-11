@@ -22,12 +22,15 @@
       1. the connection name (Rename-NetAdapter)
       2. the NIC binding states (Set-NetAdapterBinding)
       3. the static IP addresses (check-then-set per address; the
-         interface's DHCP mode is reconciled independently of the
+         interface's IPv4 DHCP mode is reconciled independently of the
          address list - a backup that recorded DHCP disabled switches
          the interface to static, a backup that recorded DHCP enabled
-         keeps DHCP - and after any address write the saved mode is
-         re-established and verified, because New-NetIPAddress itself
-         silently disables DHCP)
+         keeps DHCP - and after any address write the saved IPv4 mode
+         is re-established and verified, because New-NetIPAddress
+         itself silently disables DHCP.  The IPv6 family's Dhcp field
+         is captured and validated but deliberately never enforced:
+         IPv6 address configuration is SLAAC-managed on these adapters
+         and the restore never switches the v6 mode)
       4. the default gateway(s) with metrics and store (an active-only
          gateway restores through -PolicyStore ActiveStore, a
          persistent one through the no-PolicyStore default), and the
@@ -78,6 +81,11 @@
     Server 2016 through Windows Server 2025).  No dependencies beyond
     built-in cmdlets.  Exit codes: 0 = everything restored or already
     correct, 1 = any failure.
+    Supported environments: English-locale Windows - the benign
+    'no matching objects found' read outcome is recognized by its
+    English message text (Invoke-CimRead); on a localized guest every
+    benign absence is reported as a loud failure instead of passing as
+    an empty read, which is visible and safe but not zero-Fail.
 #>
 
 [CmdletBinding(PositionalBinding = $false)]
@@ -188,6 +196,13 @@ function Invoke-CimRead {
     # matched nothing); any other error is rethrown for the calling
     # step's try/catch to report as a FAIL - a failed read must never be
     # mistaken for "not configured".
+    # The no-match outcome is recognized by its ENGLISH message text:
+    # the CDXML layer's alternative discriminators (error ids, HResults)
+    # were not stable across the PowerShell 5.1 builds this tool
+    # supports, so supported environments are English-locale Windows
+    # (as documented in the NOTES).  On a localized guest a benign
+    # absence surfaces as a loud per-item FAIL instead of a silent
+    # skip - the safe direction, and visible.
     # (The scriptblock runs under dynamic scoping: it may reference
     # variables of its defining scope, which is by design here.  Keep
     # this function's own locals limited to $Query and $message - a
@@ -362,6 +377,33 @@ function Test-BackupShape {
                 $problem = Test-BackupValue -Value $familyObject.($check[0]) -Kind $check[1]
                 if ($problem) { Fail-Restore "$where ($mac): '$family.$($check[0])' is not $problem - not a valid Export-NetConfig.ps1 v1 backup." }
             }
+            # A recorded-absent family must be EMPTY: the exporter's
+            # absent-family template (an IPv6 interface that does not
+            # exist) carries Present=false and four empty lists, so any
+            # non-empty list under Present=false is damage or foreign -
+            # and the restore would skip the family silently while the
+            # summary still claimed completeness.  Symmetric check for
+            # both families; the IPv4-specific case below remains, an
+            # all-empty absent IPv4 is still a writer-impossible shape.
+            if (-not [bool]$familyObject.Present) {
+                foreach ($listName in @('StaticAddresses', 'DefaultGateways', 'DnsServers', 'StaticRoutes')) {
+                    $absentList = ConvertTo-List -Value $familyObject.($listName)
+                    if ($absentList.Count -gt 0) {
+                        Fail-Restore "$where ($mac): '$family.$listName' is non-empty while '$family.Present' is false - the exporter never writes this shape; this is not a valid Export-NetConfig.ps1 v1 backup."
+                    }
+                }
+            }
+            # IPv4 is special-cased: the export NEVER writes a
+            # Present=false IPv4 family (an absent IPv4 interface is a
+            # hard EXPORT failure, not a recorded absence) - so a backup
+            # carrying one is damaged or foreign, and accepting it would
+            # silently skip the whole IPv4 family (addresses, gateway,
+            # DNS, routes, metric) with a summary that still claims
+            # "every item applied".  Rejected up front like any other
+            # shape the writer cannot produce.
+            if ($family -eq 'IPv4' -and -not [bool]$familyObject.Present) {
+                Fail-Restore "$where ($mac): 'IPv4.Present' is false - the exporter never writes an absent IPv4 family (it fails the export instead); this is not a valid Export-NetConfig.ps1 v1 backup."
+            }
             if ($familyObject.Present) {
                 # InterfaceMetric is validated with a DIRECT call, not
                 # through a single-pair loop: '@(@('InterfaceMetric',
@@ -512,7 +554,10 @@ function Restore-StaticAddresses {
         return    # nothing was saved for this family (IPv6 absent)
     }
 
-    # IPv4 only: the interface's DHCP mode is reconciled FIRST and
+    # IPv4 only (the IPv6 family's mode is deliberately never enforced -
+    # SLAAC owns v6 address state on these adapters and the exported
+    # Dhcp token for v6 is a recorded observation, not a restore item):
+    # the interface's IPv4 DHCP mode is reconciled FIRST and
     # INDEPENDENTLY of the manual-address list, from the flag the
     # backup recorded.  The list and the mode are separate facts: a
     # backup can legitimately record a present IPv4 interface with DHCP
@@ -590,13 +635,13 @@ function Restore-StaticAddresses {
         }
     }
 
-    # New-NetIPAddress has a documented side effect: adding a static
-    # address DISABLES DHCP on the interface it applies to.  Without
-    # this re-check a mixed backup (DHCP enabled alongside manual
-    # addresses) would exit with the freshly restored address AND the
-    # DHCP mode silently off - the only divergence between the
+    # New-NetIPAddress has a documented side effect on IPv4: adding a
+    # static address DISABLES DHCP on the interface it applies to.
+    # Without this re-check a mixed backup (DHCP enabled alongside
+    # manual addresses) would exit with the freshly restored address
+    # AND the DHCP mode silently off - the only divergence between the
     # backup and the machine, invisible in every summary up to now.
-    # Whenever an address was newly written, the saved mode is
+    # Whenever an address was newly written, the saved IPv4 mode is
     # re-established and VERIFIED, and the written addresses are
     # verified to have survived their own writes (an address whose
     # restore already FAILED is not re-reported here - its failure is
@@ -644,7 +689,11 @@ function Restore-StaticAddresses {
                 }
             }
         } catch {
-            Add-Result 'FAIL' $scope "post-write verification of the DHCP mode failed: $($_.Exception.Message)"
+            # The message names the OPERATION generically, on purpose:
+            # this try covers both the mode re-read/re-apply and the
+            # address re-reads - the exception Message from the provider
+            # names the failing cmdlet itself.
+            Add-Result 'FAIL' $scope "verification after the address writes failed: $($_.Exception.Message)"
         }
     }
 }
