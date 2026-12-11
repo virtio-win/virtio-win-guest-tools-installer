@@ -48,6 +48,17 @@
   <ItemGroup>
     <PackageReference Include="WixToolset.Bal.wixext" Version="6.0.2" />
   </ItemGroup>
+  <PropertyGroup>
+    <!-- Visual C++ calls its x86 configuration Win32. -->
+    <QgaBAFunctionsPlatform Condition="'$(Platform)' == 'x86'">Win32</QgaBAFunctionsPlatform>
+    <QgaBAFunctionsPlatform Condition="'$(Platform)' == 'x64'">x64</QgaBAFunctionsPlatform>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="QgaBAFunctions\QgaBAFunctions.vcxproj">
+      <SetPlatform>Platform=$(QgaBAFunctionsPlatform)</SetPlatform>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+  </ItemGroup>
   <Target Name="BuildBundledDriverMsis"
           BeforeTargets="CoreCompile"
           Condition=" '$(BuildBundledDriverMsis)' == 'true' and '$(DesignTimeBuild)' != 'true' ">
