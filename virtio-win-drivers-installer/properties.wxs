@@ -126,7 +126,8 @@
              after AppSearch (installSequence.wxs) while the old product
              - and with it both the marker and its feature states - is
              still fully installed (RemoveExistingProducts removes it
-             much later, at 1501), so neither input races the removal.
+             much later, immediately after InstallInitialize), so
+             neither input races the removal.
              A DLL-backed action rather than a type-51 row: the verdict
              needs Win32 API access a property assignment cannot give. -->
         <CustomAction
@@ -159,6 +160,25 @@
              pre-hook behavior; the standard spelling is
              VIO_CONFIG_HOOK_DISABLE=1. -->
         <Property Id="VIO_CONFIG_HOOK_DISABLE" Secure="yes" />
+        <!-- The explicit consumption opt-in: a backup file that already
+             exists is applied by the restore ONLY when the installing
+             operator asks for it with VIO_CONFIG_HOOK_CONSUME=1. The
+             default is silence: fresh installs never consume anything,
+             and upgrade sessions consume only what their own capture
+             armed (the ConfigHookCapture CA sets the internal armed
+             flag; a capture that failed under the ignore policy arms
+             nothing and the leftover file is left alone). Any non-empty
+             value counts as the request. On the consume path the arming
+             verdict is deliberately bypassed - explicit intent beats the
+             leftover-guard - a missing backup is the benign miss, and
+             the backup directory must still satisfy the security policy
+             (ConfigHook.cpp). Composable with VIO_CONFIG_HOOK_RESTORE to
+             a fully customer-controlled import hook:
+             VIO_CONFIG_HOOK_CONSUME=1 with
+             VIO_CONFIG_HOOK_RESTORE=C:\path\tool.ps1 runs the named
+             script with -Path <canonical json> and applies whatever the
+             operator's own tooling wants from that file. -->
+        <Property Id="VIO_CONFIG_HOOK_CONSUME" Secure="yes" />
         <!-- The immediate, pre-RemoveExistingProducts capture. Return is
              the build-time failure policy (the wixproj ConfigHookPolicy
              knob): "check" (the default) aborts the upgrade BEFORE any
@@ -177,7 +197,11 @@
              the churn is sunk cost, aborting could not undo it, so a
              script failure is logged loudly and ignored; the backup file
              is kept and the idempotent script is the re-runnable
-             recovery. The missing-backup case never reaches the script
+             recovery. Scheduled on upgrade sessions and on explicit
+             VIO_CONFIG_HOOK_CONSUME requests only (installSequence.wxs):
+             it applies the backup this session's capture armed, or the
+             one the consume request names, never a silently-inherited
+             leftover. The missing-backup case never reaches the script
              (a benign no-op inside the CA). -->
         <CustomAction
             Id="CA_ConfigHookRestore"
@@ -189,7 +213,9 @@
         </CustomAction>
         <!-- The rollback twin of the restore: re-applies the captured
          configuration when a field-hop install rolls back and the
-         devices were already re-created. -->
+         devices were already re-created. Same scheduling and
+         consumed-data policy as the restore (armed-by-this-hop or an
+         explicit consume request). -->
         <CustomAction
             Id="CA_ConfigHookRollbackRestore"
             BinaryRef="ConfManagementDll"
@@ -198,23 +224,32 @@
             Execute="rollback">
         </CustomAction>
         <!-- The Type-51 "arm" rows compose the deferred CustomActionData
-             at generation time: "<backupPath>|<overrideScriptOrEmpty>".
+             at generation time:
+             "<backupPath>|<overrideScriptOrEmpty>|<armedFlagOrEmpty>|<consumeFlagOrEmpty>".
              The '|' separator is this installer's established
-             deferred-data convention (Windows paths never contain it);
-             the backup path MUST match the one ConfigHookCapture composes
-             from CommonAppDataFolder (ConfigHook.cpp,
+             deferred-data convention (Windows paths never contain it and
+             neither flag is documented to carry free text); the backup
+             path MUST match the one ConfigHookCapture composes from
+             CommonAppDataFolder (ConfigHook.cpp,
              CONFIG_HOOK_BACKUP_RELPATH) - one resolver, two spellings
              forced by the deferred-CustomActionData design. An unset
-             override property expands to the empty string, selecting the
-             built-in script. -->
+             property expands to the empty string: an empty override
+             selects the built-in script, an empty armed flag means "the
+             capture did not arm this hop" (the restore then consumes
+             nothing unless CONSUME is set), an empty consume flag means
+             "no explicit request". The armed flag is set at RUNTIME by
+             the capture CA into the VIO_CONFIG_HOOK_ARMED session
+             property; the arm rows below run after the capture
+             (installSequence.wxs), so the composed data carries the
+             capture's verdict. -->
         <CustomAction
             Id="CA_SetVioConfigHookArms"
             Property="CA_ConfigHookRestore"
-            Value="[CommonAppDataFolder]Virtio-Win\netconfig-backup.json|[VIO_CONFIG_HOOK_RESTORE]" />
+            Value="[CommonAppDataFolder]Virtio-Win\netconfig-backup.json|[VIO_CONFIG_HOOK_RESTORE]|[VIO_CONFIG_HOOK_ARMED]|[VIO_CONFIG_HOOK_CONSUME]" />
         <CustomAction
             Id="CA_SetVioConfigHookRollbackArms"
             Property="CA_ConfigHookRollbackRestore"
-            Value="[CommonAppDataFolder]Virtio-Win\netconfig-backup.json|[VIO_CONFIG_HOOK_RESTORE]" />
+            Value="[CommonAppDataFolder]Virtio-Win\netconfig-backup.json|[VIO_CONFIG_HOOK_RESTORE]|[VIO_CONFIG_HOOK_ARMED]|[VIO_CONFIG_HOOK_CONSUME]" />
 	<CustomAction Id="CA_ScheduleReboot"
             Property="REBOOT"
             Value="Force"

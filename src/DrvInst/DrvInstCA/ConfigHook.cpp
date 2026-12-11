@@ -30,6 +30,7 @@
  */
 #include "stdafx.h"
 #include "ConfigHookResourceIds.h"
+#include <aclapi.h>
 
 // A thin launcher: this custom action never inspects the network
 // configuration - it extracts the embedded capture/restore script (or takes
@@ -93,35 +94,353 @@ static BOOL ConfigHookFileExists(LPCWSTR pszPath)
     return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
 }
 
-static HRESULT EnsureParentDirectory(LPCWSTR pszPath)
+// ---------------------------------------------------------------------------
+// the backup directory's security policy
+// ---------------------------------------------------------------------------
+
+// Every write-bit the verify path refuses to see in a trustee that is
+// neither SYSTEM nor Administrators.  Reads and executes are tolerable in
+// a pre-existing directory (reading the backup never applies it); any of
+// these bits is not.
+static const DWORD CONFIG_HOOK_FOREIGN_WRITE_MASK =
+    GENERIC_ALL | GENERIC_WRITE | DELETE | WRITE_DAC | WRITE_OWNER |
+    FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_ADD_SUBDIRECTORY |
+    FILE_DELETE_CHILD | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
+
+static HRESULT BuildHookDirectorySecurity(PSID* ppSystemSid, PSID* ppAdminsSid, PACL* ppDacl)
 {
-    // Creates the parent directory of pszPath when it does not exist yet
-    // (the first capture on a machine creates %ProgramData%\Virtio-Win).
-    // An existing FILE of that name is as unusable as a missing directory
-    // and fails loudly; the parent of the path is assumed to exist
-    // (C:\ProgramData does).
+    // The one canonical descriptor set the backup directory is created
+    // with, repaired to, and verified against: full control for SYSTEM
+    // and the Administrators group, inheritable by the backup files, no
+    // other principal.  Built programmatically (rather than parsed from
+    // an SDDL string) so the SID authorities come from the SDK
+    // constants, and so the very same SIDs serve the owner check at
+    // verify time.
+    HRESULT hr = S_OK;
+    PSID pSystemSid = NULL;
+    PSID pAdminsSid = NULL;
+    PACL pDacl = NULL;
+    EXPLICIT_ACCESSW ea[2] = {};
+
+    static const SID_IDENTIFIER_AUTHORITY s_ntAuthority = SECURITY_NT_AUTHORITY;
+
+    if (!AllocateAndInitializeSid((PSID_IDENTIFIER_AUTHORITY)&s_ntAuthority, 1,
+            SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &pSystemSid))
+    {
+        ExitOnWin32Error(GetLastError(), hr, "failed to build the SYSTEM SID");
+    }
+    if (!AllocateAndInitializeSid((PSID_IDENTIFIER_AUTHORITY)&s_ntAuthority, 2,
+            SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+            0, 0, 0, 0, 0, 0, &pAdminsSid))
+    {
+        ExitOnWin32Error(GetLastError(), hr, "failed to build the Administrators SID");
+    }
+
+    ea[0].grfAccessPermissions = GENERIC_ALL;
+    ea[0].grfAccessMode = SET_ACCESS;
+    ea[0].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[0].Trustee.ptstrName = (LPWSTR)pSystemSid;
+    ea[1].grfAccessPermissions = GENERIC_ALL;
+    ea[1].grfAccessMode = SET_ACCESS;
+    ea[1].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[1].Trustee.ptstrName = (LPWSTR)pAdminsSid;
+
+    {
+        DWORD er = SetEntriesInAclW(ARRAYSIZE(ea), ea, NULL, &pDacl);
+        if (er != ERROR_SUCCESS)
+        {
+            hr = HRESULT_FROM_WIN32(er);
+            ExitOnFailure(hr, "failed to build the backup directory DACL");
+        }
+    }
+
+    *ppSystemSid = pSystemSid;
+    *ppAdminsSid = pAdminsSid;
+    *ppDacl = pDacl;
+
+LExit:
+    if (FAILED(hr))
+    {
+        if (pDacl != NULL)
+        {
+            LocalFree(pDacl);
+        }
+        if (pSystemSid != NULL)
+        {
+            FreeSid(pSystemSid);
+        }
+        if (pAdminsSid != NULL)
+        {
+            FreeSid(pAdminsSid);
+        }
+    }
+    return hr;
+}
+
+static HRESULT VerifyHookDirectorySecurity(LPCWSTR pszDir, PSID pSystemSid, PSID pAdminsSid)
+{
+    // Whether an EXISTING directory may be trusted with the backup the
+    // deferred restore applies as SYSTEM.  S_OK: trusted owner (SYSTEM
+    // or Administrators) and no write access for any other principal.
+    // S_FALSE: the policy is not satisfied - the CALLER decides between
+    // repair (the capture, which is about to overwrite the backup with
+    // its own fresh data) and refusal (the restore/rollback side, which
+    // would be applying whatever already sits there).  An error HRESULT:
+    // the security information itself could not be read - never trusted.
+    //
+    // The check is deliberately substance-first: an inherited,
+    // non-protected DACL from %ProgramData% fails it exactly because
+    // the inherited ACEs grant standard users directory-append rights,
+    // so the foreign-write-ACE walk alone rejects every directory a
+    // standard user could smuggle a backup into - an exotic clean-but-
+    // inherited descriptor still passes only when no foreign write ACE
+    // is actually present.
+    HRESULT hr = S_OK;
+    PSID pOwner = NULL;
+    PACL pDacl = NULL;
+    PSECURITY_DESCRIPTOR pSd = NULL;
+    BOOL bTrustedOwner = FALSE;
+    BOOL bAclOk = FALSE;
+
+    {
+        DWORD er = GetNamedSecurityInfoW((LPWSTR)pszDir, SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &pOwner, NULL, &pDacl, NULL, &pSd);
+        if (er != ERROR_SUCCESS)
+        {
+            hr = HRESULT_FROM_WIN32(er);
+            LogReport(hr, L"the security information of the backup directory '%s' could not be read (error %u) - it is not trusted", pszDir, er);
+            ExitFunction();
+        }
+    }
+
+    bTrustedOwner = (pOwner != NULL)
+        && (EqualSid(pOwner, pSystemSid) || EqualSid(pOwner, pAdminsSid));
+    if (!bTrustedOwner)
+    {
+        LogReport(E_FAIL, L"the backup directory '%s' fails the security policy: its owner is neither SYSTEM nor the Administrators group", pszDir);
+    }
+
+    bAclOk = TRUE;
+    if (pDacl == NULL)
+    {
+        LogReport(E_FAIL, L"the backup directory '%s' fails the security policy: it carries no DACL (no restriction at all)", pszDir);
+        bAclOk = FALSE;
+    }
+    else
+    {
+        ACL_SIZE_INFORMATION asi = {};
+        if (!GetAclInformation(pDacl, &asi, sizeof(asi), AclSizeInformation))
+        {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            LogReport(hr, L"the DACL of the backup directory '%s' could not be read (error %u) - it is not trusted", pszDir, GetLastError());
+            ExitFunction();
+        }
+        for (DWORD i = 0; i < asi.AceCount; ++i)
+        {
+            LPVOID pAce = NULL;
+            if (!GetAce(pDacl, i, &pAce))
+            {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+                LogReport(hr, L"the DACL of the backup directory '%s' could not be read (error %u) - it is not trusted", pszDir, GetLastError());
+                ExitFunction();
+            }
+            ACE_HEADER* pHeader = (ACE_HEADER*)pAce;
+            if (pHeader->AceType == ACCESS_ALLOWED_ACE_TYPE)
+            {
+                ACCESS_ALLOWED_ACE* pAllowed = (ACCESS_ALLOWED_ACE*)pAce;
+                PSID pTrustee = (PSID)(&pAllowed->SidStart);
+                if (EqualSid(pTrustee, pSystemSid) || EqualSid(pTrustee, pAdminsSid))
+                {
+                    continue;
+                }
+                if (pAllowed->Mask & CONFIG_HOOK_FOREIGN_WRITE_MASK)
+                {
+                    LogReport(E_FAIL, L"the backup directory '%s' fails the security policy: an access entry grants write access (mask 0x%08x) to a principal that is neither SYSTEM nor Administrators", pszDir, pAllowed->Mask);
+                    bAclOk = FALSE;
+                }
+                // A foreign read/execute-only ACE is tolerated: reading
+                // the backup never applies it.
+            }
+            else if (pHeader->AceType == ACCESS_DENIED_ACE_TYPE)
+            {
+                // A deny entry only restricts further; one aimed at
+                // SYSTEM or Administrators would make this code's own
+                // writes fail loudly on their own.
+                continue;
+            }
+            else
+            {
+                // Object-inherited / compound / callback ACEs: not a
+                // descriptor this code authored, and not one whose
+                // semantics the walk above can judge - refuse.
+                LogReport(E_FAIL, L"the backup directory '%s' fails the security policy: its DACL carries an access entry of unexpected type %u", pszDir, (DWORD)pHeader->AceType);
+                bAclOk = FALSE;
+            }
+        }
+    }
+
+    hr = (bTrustedOwner && bAclOk) ? S_OK : S_FALSE;
+
+LExit:
+    if (pSd != NULL)
+    {
+        // GetNamedSecurityInfoW allocated the owner, the DACL and the
+        // descriptor from one buffer.
+        LocalFree(pSd);
+    }
+    return hr;
+}
+
+static HRESULT ApplyHookDirectorySecurity(LPCWSTR pszDir, PSID pAdminsSid, PACL pDacl)
+{
+    // Writes the canonical descriptor onto an EXISTING directory: the
+    // protected DACL replaces whatever the directory carried (the
+    // PROTECTED flag stops the inheritance), and the owner moves to the
+    // Administrators group.  The owner change needs the take-ownership
+    // privilege when the caller is not the owner - SetNamedSecurityInfoW
+    // enables it for elevated callers, which is exactly who every caller
+    // of this function runs as (the impersonated installing
+    // administrator on the capture side, SYSTEM on any other).
+    DWORD er = SetNamedSecurityInfoW((LPWSTR)pszDir, SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        pAdminsSid, NULL, pDacl, NULL);
+    if (er != ERROR_SUCCESS)
+    {
+        return HRESULT_FROM_WIN32(er);
+    }
+    return S_OK;
+}
+
+static HRESULT EnsureSecureBackupDirectory(LPCWSTR pszPath, BOOL bAllowRepair)
+{
+    // Derives the backup DIRECTORY from the backup file path, creates
+    // it with the canonical hardened descriptor when missing, and
+    // verifies (and - capture side only - repairs) it when present.
+    // An existing FILE of the directory's name is as unusable as a
+    // missing directory and fails loudly; the parent of the path is
+    // assumed to exist (C:\ProgramData does).
+    //
+    // This is the security boundary of the hook: the deferred restore
+    // applies whatever JSON sits in this directory as SYSTEM, so a
+    // directory a standard user could write into is one the user can
+    // pre-load with attacker-chosen per-adapter settings.  A standard
+    // user CAN create directories under %ProgramData% (the inherited
+    // ACL grants append rights), which is why this policy exists.
+    // The CAPTURE may repair a failing pre-existing directory (it
+    // runs impersonated as the installing admin and overwrites the
+    // backup wholesale with this hop's own fresh capture, so after a
+    // successful repair only this session's bytes can be consumed -
+    // together with the armed-flag discipline the stale-content
+    // window is closed); the repair path also keeps machines that
+    // carry a %ProgramData%\Virtio-Win from the legacy viocfg.cfg era
+    // (default inherited ACLs) upgradeable instead of failing them.
+    // The RESTORE side never repairs: it is the side that APPLIES
+    // the directory's content, and repairing a directory does not
+    // legitimize the content that is already in it - a pre-existing
+    // directory it cannot verify is failed visibly and never applied.
+    HRESULT hr = S_OK;
     wchar_t wzDir[MAX_PATH + 1] = {};
+    PSID pSystemSid = NULL;
+    PSID pAdminsSid = NULL;
+    PACL pDacl = NULL;
+    PSECURITY_DESCRIPTOR pSd = NULL;
+    SECURITY_ATTRIBUTES sa = {};
+    DWORD attrs = 0;
     LPCWSTR pszSlash = wcsrchr(pszPath, L'\\');
     size_t cchDir = pszSlash ? (size_t)(pszSlash - pszPath) : 0;
+
     if (cchDir == 0 || cchDir >= ARRAYSIZE(wzDir))
     {
         return E_INVALIDARG;
     }
     StringCchCopyNW(wzDir, ARRAYSIZE(wzDir), pszPath, cchDir);
-    if (!CreateDirectoryW(wzDir, NULL))
+
+    hr = BuildHookDirectorySecurity(&pSystemSid, &pAdminsSid, &pDacl);
+    ExitOnFailure(hr, "failed to compose the backup directory security descriptor");
+
+    attrs = GetFileAttributesW(wzDir);
+    if (attrs == INVALID_FILE_ATTRIBUTES)
     {
-        DWORD err = GetLastError();
-        if (err != ERROR_ALREADY_EXISTS)
+        // Create the directory already carrying the protected DACL -
+        // there is no window in which it exists with the inherited,
+        // standard-user-appendable ProgramData ACL.
+        pSd = (PSECURITY_DESCRIPTOR)LocalAlloc(LPTR, SECURITY_DESCRIPTOR_MIN_LENGTH);
+        ExitOnNull(pSd, hr, E_OUTOFMEMORY, "failed to allocate the backup directory security descriptor");
+        if (!InitializeSecurityDescriptor(pSd, SECURITY_DESCRIPTOR_REVISION))
         {
-            return HRESULT_FROM_WIN32(err);
+            ExitOnWin32Error(GetLastError(), hr, "failed to initialize the backup directory security descriptor");
+        }
+        if (!SetSecurityDescriptorDacl(pSd, TRUE, pDacl, FALSE))
+        {
+            ExitOnWin32Error(GetLastError(), hr, "failed to set the backup directory DACL");
+        }
+        if (!SetSecurityDescriptorControl(pSd, SE_DACL_PROTECTED, SE_DACL_PROTECTED))
+        {
+            ExitOnWin32Error(GetLastError(), hr, "failed to protect the backup directory DACL against inheritance");
+        }
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = pSd;
+        if (!CreateDirectoryW(wzDir, &sa))
+        {
+            ExitOnWin32Error(GetLastError(), hr, "failed to create the backup directory");
+        }
+        LogReport(S_OK, L"the backup directory '%s' was created with an explicit SYSTEM/Administrators-only security descriptor (no inheritance)", wzDir);
+    }
+    else if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+    {
+        LogReport(E_FAIL, L"'%s' exists but is a file - the backup directory cannot be created", wzDir);
+        ExitFunction1(hr = E_FAIL);
+    }
+    else
+    {
+        hr = VerifyHookDirectorySecurity(wzDir, pSystemSid, pAdminsSid);
+        ExitOnFailure(hr, "reading the backup directory's security information failed");
+        if (hr == S_OK)
+        {
+            LogReport(S_OK, L"the existing backup directory '%s' satisfies the security policy (SYSTEM/Administrators owner, no other write access)", wzDir);
+        }
+        else if (bAllowRepair)
+        {
+            LogReport(S_OK, L"the existing backup directory '%s' does not satisfy the security policy - repairing it before the backup is written (the capture replaces the backup wholesale, so only this session's capture can be consumed)", wzDir);
+            hr = ApplyHookDirectorySecurity(wzDir, pAdminsSid, pDacl);
+            ExitOnFailure(hr, "failed to apply the security policy to the existing backup directory");
+            hr = VerifyHookDirectorySecurity(wzDir, pSystemSid, pAdminsSid);
+            ExitOnFailure(hr, "reading the repaired backup directory's security information failed");
+            if (hr != S_OK)
+            {
+                LogReport(E_FAIL, L"the backup directory '%s' still does not satisfy the security policy after the repair - it is refused", wzDir);
+                ExitFunction1(hr = E_FAIL);
+            }
+        }
+        else
+        {
+            LogReport(E_FAIL, L"the backup directory '%s' does not satisfy the security policy (owner and/or write access) - it is not trusted, the backup file inside it is NOT applied (a pre-existing backup can be applied explicitly via VIO_CONFIG_HOOK_CONSUME only from a directory that satisfies the policy)", wzDir);
+            ExitFunction1(hr = E_FAIL);
         }
     }
-    DWORD attrs = GetFileAttributesW(wzDir);
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+    hr = S_OK;
+
+LExit:
+    if (pSd != NULL)
     {
-        return E_FAIL;
+        LocalFree(pSd);
     }
-    return S_OK;
+    if (pDacl != NULL)
+    {
+        LocalFree(pDacl);
+    }
+    if (pSystemSid != NULL)
+    {
+        FreeSid(pSystemSid);
+    }
+    if (pAdminsSid != NULL)
+    {
+        FreeSid(pAdminsSid);
+    }
+    return hr;
 }
 
 static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath)
@@ -251,26 +570,74 @@ LExit:
     return hr;
 }
 
-static HRESULT SplitConfigHookData(LPCWSTR pszData, LPWSTR* ppszJsonPath, LPWSTR* ppszOverride)
+static HRESULT SplitConfigHookData(
+    LPCWSTR pszData,
+    LPWSTR* ppszJsonPath,
+    LPWSTR* ppszOverride,
+    LPWSTR* ppszArmed,
+    LPWSTR* ppszConsume)
 {
-    // The deferred CustomActionData: "<jsonPath>|<overrideScriptOrEmpty>".
+    // The deferred CustomActionData, composed by the Type-51 arm rows
+    // (properties.wxs):
+    //   "<jsonPath>|<overrideScriptOrEmpty>|<armedFlagOrEmpty>|<consumeFlagOrEmpty>"
     // The '|' separator is this installer's established deferred-data
-    // convention - Windows file paths cannot contain it.  An empty
-    // override (or no separator at all) selects the built-in script.
+    // convention - Windows file paths cannot contain it, and neither
+    // flag property is documented to carry free text (any non-empty
+    // value counts as set, the same spelling-tolerant rule
+    // VIO_CONFIG_HOOK_DISABLE uses).
+    //
+    // The ARMED flag is set (non-empty) by THIS session's capture when
+    // its run verifiably produced the backup file - it rides the
+    // VIO_CONFIG_HOOK_ARMED session property into the arm rows.  The
+    // CONSUME flag mirrors VIO_CONFIG_HOOK_CONSUME, the command-line
+    // opt-in that applies a backup on a fresh install (or against the
+    // arming verdict on an upgrade) by explicit operator request.
+    //
+    // Missing trailing fields (a shorter writer than this package's own
+    // arm rows - never the case within one package) parse as empty: an
+    // empty override selects the built-in script, an empty armed field
+    // means "not armed", an empty consume field means "no consume
+    // request" - all the safe defaults.  More fields than four is
+    // undatable data and fails loudly: no field the writer emits can
+    // contain the separator.
     HRESULT hr = S_OK;
-    LPCWSTR pszSeparator = wcschr(pszData, L'|');
-    size_t cchJson = pszSeparator ? (size_t)(pszSeparator - pszData) : wcslen(pszData);
+    LPCWSTR pszCursor = pszData;
+
+    // Walk the four fields.  First field: the backup path, required.
+    LPCWSTR pszSeparator = wcschr(pszCursor, L'|');
+    size_t cchJson = pszSeparator ? (size_t)(pszSeparator - pszCursor) : wcslen(pszCursor);
     if (cchJson == 0)
     {
         LogReport(E_FAIL, L"the custom action data '%s' carries no backup file path - the script cannot be run", pszData);
         return E_INVALIDARG;
     }
-    hr = StrAllocString(ppszJsonPath, pszData, 0);
+    hr = StrAllocString(ppszJsonPath, pszCursor, 0);
     ExitOnFailure(hr, "failed to allocate the backup path");
     (*ppszJsonPath)[cchJson] = L'\0';
 
-    hr = StrAllocString(ppszOverride, pszSeparator ? pszSeparator + 1 : L"", 0);
-    ExitOnFailure(hr, "failed to allocate the override script path");
+    // Remaining fields: override, armed, consume - each up to the next
+    // separator or the end of the data.
+    for (int iField = 0; iField < 3; ++iField)
+    {
+        LPWSTR* ppszTarget = (iField == 0) ? ppszOverride : (iField == 1) ? ppszArmed : ppszConsume;
+        if (pszSeparator == NULL)
+        {
+            hr = StrAllocString(ppszTarget, L"", 0);
+            ExitOnFailure(hr, "failed to allocate an empty custom action data field");
+            continue;
+        }
+        pszCursor = pszSeparator + 1;
+        pszSeparator = wcschr(pszCursor, L'|');
+        size_t cchField = pszSeparator ? (size_t)(pszSeparator - pszCursor) : wcslen(pszCursor);
+        hr = StrAllocString(ppszTarget, pszCursor, 0);
+        ExitOnFailure(hr, "failed to allocate a custom action data field");
+        (*ppszTarget)[cchField] = L'\0';
+    }
+    if (pszSeparator != NULL)
+    {
+        LogReport(E_FAIL, L"the custom action data '%s' carries more fields than the '<backup path>|<override>|<armed>|<consume>' shape - the data is not valid", pszData);
+        ExitFunction1(hr = E_INVALIDARG);
+    }
 
 LExit:
     return hr;
@@ -343,14 +710,28 @@ static void ReadScriptTranscript(LPCWSTR pszLogPath, std::wstring& wsOutput)
     }
 }
 
-static void TerminateScriptProcessTree(HANDLE hProcess, DWORD dwProcessId)
+static void TerminateScriptProcessTree(HANDLE hJob, HANDLE hProcess, DWORD dwProcessId)
 {
-    // Kills a script run that hit the wall.  Windows PowerShell runs its
-    // script in-process, but a script may have spawned children of its
-    // own, so the documented tree kill (taskkill /T /F) is used first;
-    // terminating our own process handle afterwards is belt and braces
-    // that also reaps the process when taskkill itself cannot run, so
-    // this function never leaves the launcher waiting on a zombie.
+    // Enforces the wall clock on a run that hit it.  The primary kill
+    // is the JOB TERMINATE: the script process was assigned to the job
+    // (RunConfigScript) suspended, BEFORE it could spawn a single
+    // child, so every descendant lives in the job and terminating the
+    // job kills the entire tree atomically - no child can outlive the
+    // report of termination.
+    //
+    // The taskkill /T /F path below runs only when the job assignment
+    // failed at launch and was logged there (an exotic nested-job
+    // parent): it is the documented tree kill, best effort.  In every
+    // mode the launcher finally waits on its own process handle and
+    // falls back to terminating it - belt and braces that also reaps
+    // the process when a tree kill cannot run, so this function never
+    // leaves the launcher waiting on a zombie.
+    //
+    // Cleanup failures are reported SEPARATELY from the run's outcome
+    // (the caller has already failed the run for the timeout): an
+    // incomplete cleanup must be visible in the log as its own line,
+    // never swallowed into the exit code or replayed as a script
+    // verdict.
     HRESULT hr = S_OK;
     wchar_t wzTaskKill[MAX_PATH + 2] = {};
     LPWSTR pszCmdLine = NULL;
@@ -359,7 +740,16 @@ static void TerminateScriptProcessTree(HANDLE hProcess, DWORD dwProcessId)
 
     si.cb = sizeof(si);
 
-    if (ExpandEnvironmentStringsW(CONFIG_HOOK_TASKKILL, wzTaskKill, ARRAYSIZE(wzTaskKill)) > 0 &&
+    if (hJob != NULL)
+    {
+        if (!TerminateJobObject(hJob, ERROR_INSTALL_FAILURE))
+        {
+            LogReport(HRESULT_FROM_WIN32(GetLastError()),
+                L"terminating the script job object failed (error %u) - process tree cleanup is incomplete, a surviving child must be cleaned up manually",
+                GetLastError());
+        }
+    }
+    else if (ExpandEnvironmentStringsW(CONFIG_HOOK_TASKKILL, wzTaskKill, ARRAYSIZE(wzTaskKill)) > 0 &&
         wzTaskKill[0] != L'\0')
     {
         hr = StrAllocFormatted(&pszCmdLine, L"\"%s\" /T /F /PID %u", wzTaskKill, dwProcessId);
@@ -371,13 +761,20 @@ static void TerminateScriptProcessTree(HANDLE hProcess, DWORD dwProcessId)
             WaitForSingleObject(pi.hProcess, 30000);
             CloseHandle(pi.hProcess);
         }
+        else
+        {
+            LogReport(E_FAIL, L"the taskkill tree-kill fallback could not be launched - process tree cleanup is incomplete");
+        }
         ReleaseStr(pszCmdLine);
     }
 
     if (WaitForSingleObject(hProcess, 15000) != WAIT_OBJECT_0)
     {
         TerminateProcess(hProcess, ERROR_INSTALL_FAILURE);
-        WaitForSingleObject(hProcess, 5000);
+        if (WaitForSingleObject(hProcess, 5000) != WAIT_OBJECT_0)
+        {
+            LogReport(E_FAIL, L"the timed-out script process %u did not exit after termination - process tree cleanup is incomplete", dwProcessId);
+        }
     }
 }
 
@@ -391,16 +788,21 @@ static HRESULT RunConfigScript(
     WORD wResourceId,
     BOOL bTolerateMissingJson,
     BOOL bAppendAllowEmpty,
+    BOOL bAllowDirRepair,
     LPCWSTR pszLogSuffix
     )
 {
     // pszJsonPath is the -Path argument and the location of the transcript
     // (<json><suffix>); pszOverrideScript names the customer's replacement
     // script when set, otherwise the RCDATA-embedded built-in script runs
-    // from a temp file.  Returns S_OK when the script exited 0 (or a
-    // benign skip applied), an error HRESULT otherwise - the CALLER owns
-    // the consequence: the capture is a checked action (its failure must
-    // stop the upgrade before anything is removed), the restore is
+    // from a temp file.  bAllowDirRepair carries the backup-directory
+    // security policy to the directory step: TRUE on the capture side
+    // (create-hardened / verify / repair), FALSE everywhere the script
+    // APPLIES a backup (verify only, never repair-and-apply - see
+    // EnsureSecureBackupDirectory).  Returns S_OK when the script exited 0
+    // (or a benign skip applied), an error HRESULT otherwise - the CALLER
+    // owns the consequence: the capture is a checked action (its failure
+    // must stop the upgrade before anything is removed), the restore is
     // best-effort (the churn is already sunk cost).
     HRESULT hr = S_OK;
     LPWSTR pszScriptPath = NULL;
@@ -408,6 +810,7 @@ static HRESULT RunConfigScript(
     LPWSTR pszCmdLine = NULL;
     BOOL bDeleteScript = FALSE;
     HANDLE hTranscript = INVALID_HANDLE_VALUE;
+    HANDLE hJob = NULL;
     PROCESS_INFORMATION pi = {};
     // Declared and zeroed with the other locals, ahead of every goto LExit:
     // mid-function initializations after an Exit* jump earn C4533 warnings
@@ -426,8 +829,12 @@ static HRESULT RunConfigScript(
     }
 
     // The benign branch owned by the CA: a missing backup is "nothing to
-    // restore", not an error.  Fresh installs and disabled-hook runs reach
-    // the restore here and must see a clean success, exit script untainted.
+    // restore", not an error.  The armed path reaches here when the
+    // backup was armed by the capture but deleted before the restore
+    // ran; the consume path pre-checks presence itself with its own
+    // "consume requested" miss line (RunRestorePolicy).  Fresh installs
+    // no longer reach this action at all unless an explicit
+    // VIO_CONFIG_HOOK_CONSUME request scheduled it (installSequence.wxs).
     if (bTolerateMissingJson && !ConfigHookFileExists(pszJsonPath))
     {
         LogReport(S_OK, L"no configuration backup at '%s' - nothing to restore, the restore script is not run", pszJsonPath);
@@ -459,9 +866,11 @@ static HRESULT RunConfigScript(
     // The transcript lives next to the backup (the backup directory is
     // created on demand - the first capture on a machine has to make it)
     // and is overwritten per run: a post-mortem record that stays on the
-    // machine, unlike the MSI log.
-    hr = EnsureParentDirectory(pszJsonPath);
-    ExitOnFailure(hr, "failed to create the backup directory");
+    // machine, unlike the MSI log.  The directory step also enforces the
+    // backup-directory security policy (Create-hardened / verify, with
+    // the repair right owned by the capture).
+    hr = EnsureSecureBackupDirectory(pszJsonPath, bAllowDirRepair);
+    ExitOnFailure(hr, "the backup directory could not be created or does not satisfy the security policy");
     hr = StrAllocFormatted(&pszLogPath, L"%s%s", pszJsonPath, pszLogSuffix);
     ExitOnFailure(hr, "failed to compose the transcript path");
 
@@ -488,6 +897,17 @@ static HRESULT RunConfigScript(
             pszCmdLine, pszLogPath, CONFIG_HOOK_SCRIPT_TIMEOUT_MS / 1000);
     }
 
+    // The job owns the script's whole process tree: the process is
+    // created SUSPENDED and assigned to the job before its first
+    // instruction, so every child it later spawns is born inside the
+    // job and the wall clock can terminate the entire tree atomically
+    // (TerminateScriptProcessTree).  No KILL_ON_JOB_CLOSE limit: a
+    // customer hook that deliberately leaves a background child behind
+    // sees today's survive-on-success semantics; the job is only the
+    // timeout instrument.
+    hJob = CreateJobObjectW(NULL, NULL);
+    ExitOnNullWithLastError(hJob, hr, "failed to create the script job object");
+
     sa.nLength = sizeof(SECURITY_ATTRIBUTES);
     sa.bInheritHandle = TRUE;
     hTranscript = CreateFileW(pszLogPath, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -505,13 +925,30 @@ static HRESULT RunConfigScript(
     // CREATE_NO_WINDOW: the capture runs impersonated on the installing
     // user's desktop - no console window may flash there; the deferred
     // restore runs in session 0 where the flag is inert.  The inheritable
-    // transcript handle carries both stdout and stderr.
-    if (!CreateProcessW(NULL, pszCmdLine, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+    // transcript handle carries both stdout and stderr.  CREATE_SUSPENDED
+    // exists only for the job assignment below, before the first
+    // instruction can spawn anything.
+    if (!CreateProcessW(NULL, pszCmdLine, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &si, &pi))
     {
         ExitOnWin32Error(GetLastError(), hr, "failed to launch powershell.exe");
     }
     CloseHandle(hTranscript);
     hTranscript = INVALID_HANDLE_VALUE;
+
+    if (!AssignProcessToJobObject(hJob, pi.hProcess))
+    {
+        // Nested-job inheritance from an exotic parent can make the
+        // assignment fail; the script runs on regardless and the tree
+        // kill degrades to its taskkill fallback, which this line
+        // makes visible in the log.
+        LogReport(HRESULT_FROM_WIN32(GetLastError()),
+            L"the script process could not be assigned to its job object (error %u) - the wall clock will use the taskkill tree-kill fallback instead of a job termination",
+            GetLastError());
+        CloseHandle(hJob);
+        hJob = NULL;
+    }
+
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     pi.hThread = NULL;
 
@@ -520,7 +957,7 @@ static HRESULT RunConfigScript(
         bTimedOut = TRUE;
         LogReport(E_FAIL, L"the configuration script did not complete within the %u second wall and is being terminated (the partial transcript is at '%s')",
             CONFIG_HOOK_SCRIPT_TIMEOUT_MS / 1000, pszLogPath);
-        TerminateScriptProcessTree(pi.hProcess, pi.dwProcessId);
+        TerminateScriptProcessTree(hJob, pi.hProcess, pi.dwProcessId);
     }
     if (!GetExitCodeProcess(pi.hProcess, &dwExitCode))
     {
@@ -560,6 +997,10 @@ LExit:
     {
         CloseHandle(pi.hProcess);
     }
+    if (hJob != NULL)
+    {
+        CloseHandle(hJob);
+    }
     if (hTranscript != INVALID_HANDLE_VALUE)
     {
         CloseHandle(hTranscript);
@@ -580,6 +1021,55 @@ LExit:
 // ---------------------------------------------------------------------------
 // the custom actions
 // ---------------------------------------------------------------------------
+
+static HRESULT RunRestorePolicy(
+    LPCWSTR pszJsonPath,
+    LPCWSTR pszOverride,
+    LPCWSTR pszArmed,
+    LPCWSTR pszConsume,
+    WORD wResourceId)
+{
+    // The consumption policy shared by the deferred restore and its
+    // rollback twins, in priority order:
+    //
+    //   1. VIO_CONFIG_HOOK_CONSUME (an explicit, command-line-driven
+    //      request): the armed-flag guard is deliberately bypassed -
+    //      explicit intent beats the leftover-guard - and the backup is
+    //      presence-checked: a missing file is the benign miss, logged
+    //      loudly ("consume requested, no backup found") and swallowed
+    //      with success; a present file is applied.
+    //
+    //   2. Not armed by this session's capture (no capture ran - a
+    //      fresh install; or the capture failed under the ignore
+    //      policy; or it ended without producing the backup file):
+    //      nothing is consumed.  The pre-existing - possibly stale, and
+    //      on the consume-less paths possibly hostile - backup file is
+    //      never touched by an upgrade or rollback session, and the
+    //      disposition is logged for the operator.
+    //
+    //   3. Armed: the backup this session's capture verifiably wrote is
+    //      applied (a file deleted after the capture is the benign
+    //      missing-backup skip inside RunConfigScript).
+    //
+    // Graduate the choice to the caller via the HRESULT; the restore
+    // and its twins only differ in messages and best-effort wording.
+    if (pszConsume != NULL && *pszConsume != L'\0')
+    {
+        if (!ConfigHookFileExists(pszJsonPath))
+        {
+            LogReport(S_OK, L"consume requested, but no backup file was found at '%s' - there is nothing to apply, continuing", pszJsonPath);
+            return S_OK;
+        }
+        LogReport(S_OK, L"consume requested: the backup at '%s' is applied even though this session's capture did not arm it (an explicit VIO_CONFIG_HOOK_CONSUME request overrides the arming verdict by design)", pszJsonPath);
+        return RunConfigScript(pszJsonPath, pszOverride, wResourceId, FALSE, FALSE, FALSE, L".restore.log");
+    }
+    if (pszArmed == NULL || *pszArmed == L'\0')
+    {
+        LogReport(S_OK, L"the backup location '%s' is NOT armed by this session's capture (no capture ran, or it failed, or it produced no backup) - any file that already sits there is not consumed: it would be stale or untrusted. It can be applied only by an explicit VIO_CONFIG_HOOK_CONSUME request", pszJsonPath);
+        return S_OK;
+    }
+    return RunConfigScript(pszJsonPath, pszOverride, wResourceId, TRUE, FALSE, FALSE, L".restore.log");
+}
 
 UINT __stdcall ConfigHookCapture(
     MSIHANDLE hInstall
@@ -643,12 +1133,36 @@ UINT __stdcall ConfigHookCapture(
     hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_EXPORT_RESOURCE_ID,
         FALSE,
         (pszOverride == NULL || *pszOverride == L'\0'),
+        TRUE,
         L".capture.log");
     // A capture failure is returned to the engine; the authored Return
     // policy (the build-time ConfigHookPolicy knob) decides between
     // aborting the upgrade before anything is removed ("check" - the
     // default) and continuing without a backup ("ignore").
     ExitOnFailure(hr, "the configuration capture failed");
+
+    // Arm this hop's consumption: only a capture that verifiably
+    // produced the backup file may mark it eligible for the deferred
+    // restore and the rollback twins of THIS session (the armed flag
+    // rides the VIO_CONFIG_HOOK_ARMED session property into the Type-51
+    // arm rows - see RunRestorePolicy for what consumes what).  A
+    // capture that failed never reaches this point, so under the
+    // ignore policy the pre-existing - possibly stale - backup is
+    // never consumed by the upgrade path.  The built-in export cannot
+    // reach the else branch (it either writes the file or exits
+    // nonzero); an override script that exits 0 without writing -Path
+    // can, and lands there loudly with its result honored but its
+    // backup unauthorized.
+    if (ConfigHookFileExists(pszJsonPath))
+    {
+        hr = WcaSetProperty(L"VIO_CONFIG_HOOK_ARMED", L"1");
+        ExitOnFailure(hr, "failed to set the VIO_CONFIG_HOOK_ARMED property");
+        LogReport(S_OK, L"the captured backup at '%s' arms this hop's configuration restore", pszJsonPath);
+    }
+    else
+    {
+        LogReport(E_FAIL, L"the capture script exited 0 but no backup file exists at '%s' - this session's restore is NOT armed, nothing from this location can be consumed", pszJsonPath);
+    }
 
 LExit:
     ReleaseStr(pszDisable);
@@ -667,15 +1181,24 @@ UINT __stdcall ConfigHookRestore(
     // are installed and the devices re-enumerated (its slot sits before
     // InstallFinalize, after InstallDriverPackages), so the new adapters
     // exist and the MAC-keyed script re-applies the captured settings
-    // onto them.  A missing backup is a benign success; a script failure
-    // is loud but never fails the install - the churn is already sunk
-    // cost, the backup file is kept, and the idempotent script is the
-    // documented recovery.
+    // onto them.  The action is SCHEDULED on genuine upgrade sessions
+    // and - only on an explicit VIO_CONFIG_HOOK_CONSUME request - on
+    // fresh installs; a default fresh install never runs it (the
+    // sequence condition, installSequence.wxs), so a stale or planted
+    // pre-existing backup cannot be applied there.  What it consumes is
+    // decided by the armed/consume policy in the data (RunRestorePolicy):
+    // the backup this session's capture armed, or the CONSUME-named one.
+    // A missing backup is a benign success; a script failure is loud but
+    // never fails the install - the churn is already sunk cost, the
+    // backup file is kept, and the idempotent script is the documented
+    // recovery.
     HRESULT hr = S_OK;
     UINT er = ERROR_SUCCESS;
     LPWSTR pszCustomActionData = NULL;
     LPWSTR pszJsonPath = NULL;
     LPWSTR pszOverride = NULL;
+    LPWSTR pszArmed = NULL;
+    LPWSTR pszConsume = NULL;
 
     hr = WcaInitialize(hInstall, "ConfigHookRestore");
     ExitOnFailure(hr, "Failed to initialize ConfigHookRestore");
@@ -686,13 +1209,16 @@ UINT __stdcall ConfigHookRestore(
     ExitOnFailure(hr, "Failed to get Custom Action Data.");
     WcaLog(LOGMSG_STANDARD, "Custom Action Data = '%ws'.", pszCustomActionData);
 
-    hr = SplitConfigHookData(pszCustomActionData, &pszJsonPath, &pszOverride);
+    hr = SplitConfigHookData(pszCustomActionData, &pszJsonPath, &pszOverride, &pszArmed, &pszConsume);
     ExitOnFailure(hr, "failed to parse the custom action data");
 
-    hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_RESTORE_RESOURCE_ID,
-        TRUE,
-        FALSE,
-        L".restore.log");
+    // The consumption policy (RunRestorePolicy): armed-by-this-hop
+    // backup, or an explicit VIO_CONFIG_HOOK_CONSUME request - never a
+    // silently-inherited leftover.  A backup the capture failed to
+    // produce is not consumed even under the ignore policy; a fresh
+    // install only reaches this action at all when CONSUME explicitly
+    // scheduled it (installSequence.wxs).
+    hr = RunRestorePolicy(pszJsonPath, pszOverride, pszArmed, pszConsume, CONFIG_HOOK_RESTORE_RESOURCE_ID);
 
     if (FAILED(hr))
     {
@@ -708,6 +1234,8 @@ LExit:
     ReleaseStr(pszCustomActionData);
     ReleaseStr(pszJsonPath);
     ReleaseStr(pszOverride);
+    ReleaseStr(pszArmed);
+    ReleaseStr(pszConsume);
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
     return WcaFinalize(er);
 }
@@ -727,15 +1255,20 @@ UINT __stdcall ConfigHookRollbackRestore(
     // rollback cannot (pre-hook vintages restore IPs only, at best).
     // The re-apply is MAC-keyed and idempotent, so it is correct against
     // whichever adapter state exists at its moment in the rollback
-    // playback.  Same contract as the restore: a missing backup is a
-    // benign success (kept silent on fresh installs and in-place hops
-    // by the authoring), a script failure is loud but never fails the
-    // rollback.
+    // playback.  Same scheduling and policy contract as the restore:
+    // upgrade sessions and explicit CONSUME installs, armed-or-consume
+    // consumption, best-effort failure handling.  The LATE twin
+    // (installSequence.wxs, sequenced right after RemoveExistingProducts
+    // so it runs near the end of the rollback playback) re-applies once
+    // more after the devices have had every chance to settle - the
+    // double pass is harmless to the check-then-set script.
     HRESULT hr = S_OK;
     UINT er = ERROR_SUCCESS;
     LPWSTR pszCustomActionData = NULL;
     LPWSTR pszJsonPath = NULL;
     LPWSTR pszOverride = NULL;
+    LPWSTR pszArmed = NULL;
+    LPWSTR pszConsume = NULL;
 
     hr = WcaInitialize(hInstall, "ConfigHookRollbackRestore");
     ExitOnFailure(hr, "Failed to initialize ConfigHookRollbackRestore");
@@ -746,13 +1279,16 @@ UINT __stdcall ConfigHookRollbackRestore(
     ExitOnFailure(hr, "Failed to get Custom Action Data.");
     WcaLog(LOGMSG_STANDARD, "Custom Action Data = '%ws'.", pszCustomActionData);
 
-    hr = SplitConfigHookData(pszCustomActionData, &pszJsonPath, &pszOverride);
+    hr = SplitConfigHookData(pszCustomActionData, &pszJsonPath, &pszOverride, &pszArmed, &pszConsume);
     ExitOnFailure(hr, "failed to parse the custom action data");
 
-    hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_RESTORE_RESOURCE_ID,
-        TRUE,
-        FALSE,
-        L".restore.log");
+    // The same consumption policy as the restore (RunRestorePolicy):
+    // the twin re-applies only what this hop's capture armed, or what
+    // an explicit VIO_CONFIG_HOOK_CONSUME request names.  Unarmed
+    // (a capture that failed under the ignore policy, or a rolled-back
+    // fresh install with a leftover file) stays silent as a benign
+    // success.
+    hr = RunRestorePolicy(pszJsonPath, pszOverride, pszArmed, pszConsume, CONFIG_HOOK_RESTORE_RESOURCE_ID);
 
     if (FAILED(hr))
     {
@@ -767,6 +1303,8 @@ LExit:
     ReleaseStr(pszCustomActionData);
     ReleaseStr(pszJsonPath);
     ReleaseStr(pszOverride);
+    ReleaseStr(pszArmed);
+    ReleaseStr(pszConsume);
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
     return WcaFinalize(er);
 }
