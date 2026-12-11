@@ -355,8 +355,22 @@ CONFIG_HOOK_BACKUP_FILE = "Virtio-Win\\netconfig-backup.json"
 CONFIG_HOOK_CAPTURE_CONDITION = (
     "WIX_UPGRADE_DETECTED AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE"
 )
+# The restore is scheduled on genuine upgrades and on explicit
+# VIO_CONFIG_HOOK_CONSUME requests only: a default fresh install never
+# runs it, so nothing pre-existing is ever consumed implicitly.
 CONFIG_HOOK_RESTORE_CONDITION = (
-    "NOT Installed AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE"
+    "(WIX_UPGRADE_DETECTED OR VIO_CONFIG_HOOK_CONSUME) "
+    "AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE"
+)
+# The four-field shape of the Type-51 arm rows' CustomActionData:
+# <backup path>|<override slot>|<armed slot>|<consume slot>.  The armed
+# slot is filled at runtime by the capture CA (VIO_CONFIG_HOOK_ARMED);
+# an unset armed slot means "not armed" and the restore consumes nothing
+# without an explicit consume request.
+CONFIG_HOOK_ARM_ROW_VALUES = (
+    "[CommonAppDataFolder]"
+    + CONFIG_HOOK_BACKUP_FILE
+    + "|[VIO_CONFIG_HOOK_RESTORE]|[VIO_CONFIG_HOOK_ARMED]|[VIO_CONFIG_HOOK_CONSUME]"
 )
 
 
@@ -441,7 +455,8 @@ def test_config_hook_custom_actions(get_msis):
             "%s: the rollback restore twin must carry the rollback flag" % msi.get_arch()
         )
         # the Type-51 arm rows: CustomActionData = backup path + the
-        # override-script slot, '|'-separated, aimed at the deferred pair
+        # override-script slot + the armed slot + the consume slot,
+        # '|'-separated, aimed at the deferred pair
         for arm, deferred in (
             ("CA_SetVioConfigHookArms", "CA_ConfigHookRestore"),
             ("CA_SetVioConfigHookRollbackArms", "CA_ConfigHookRollbackRestore"),
@@ -453,13 +468,11 @@ def test_config_hook_custom_actions(get_msis):
             assert row[1] == deferred, (
                 "%s: %s must set the CustomActionData of %s" % (msi.get_arch(), arm, deferred)
             )
-            assert row[2] == (
-                "[CommonAppDataFolder]"
-                + CONFIG_HOOK_BACKUP_FILE
-                + "|[VIO_CONFIG_HOOK_RESTORE]"
-            ), (
-                "%s: %s must arm %s with the canonical backup file (%s) "
-                "and the VIO_CONFIG_HOOK_RESTORE override slot"
+            assert row[2] == CONFIG_HOOK_ARM_ROW_VALUES, (
+                "%s: %s must arm %s with the canonical backup file (%s), "
+                "the VIO_CONFIG_HOOK_RESTORE override slot, the capture's "
+                "VIO_CONFIG_HOOK_ARMED slot and the VIO_CONFIG_HOOK_CONSUME "
+                "slot, '|'-separated"
                 % (msi.get_arch(), arm, deferred, CONFIG_HOOK_BACKUP_FILE)
             )
 
@@ -469,8 +482,11 @@ def test_config_hook_sequence(get_msis):
     The configuration-hook InstallExecuteSequence rows and their gating
     conditions: the capture runs on the upgrade-driven field hop only
     (WIX_UPGRADE_DETECTED AND NOT VIO_INPLACE_HOP), inside the pre-REP
-    window; the restore and its rollback twin run on fresh installs and
-    field hops (NOT Installed AND NOT VIO_INPLACE_HOP); VIO_CONFIG_HOOK_DISABLE
+    window; the restore and its rollback twins run on genuine upgrade
+    sessions and explicit VIO_CONFIG_HOOK_CONSUME requests only
+    ((WIX_UPGRADE_DETECTED OR VIO_CONFIG_HOOK_CONSUME) AND NOT
+    VIO_INPLACE_HOP) - a default fresh install never schedules them, so
+    nothing pre-existing is consumed implicitly; VIO_CONFIG_HOOK_DISABLE
     silences all three; each Type-51 arm row precedes the action it arms.
     """
     for msi in get_msis:
