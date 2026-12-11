@@ -16,6 +16,9 @@
         LogoFile="Resources/Logo.png"
         ThemeFile="Resources/Theme.xml"
         LocalizationFile="Resources/Theme.wxl"/>
+      <!-- Preserve QGA's force-copy policy when Burn plans its major upgrade. -->
+      <Payload SourceFile="$(var.QgaBAFunctions.TargetPath)"
+               Name="QgaBAFunctions.dll" bal:BAFunctions="yes" />
     </BootstrapperApplication>
     <Chain>
       <MsiPackage
@@ -44,10 +47,10 @@
       <MsiPackage SourceFile="$(var.SpiceVdagent86MsiPath)"
          InstallCondition="NOT VersionNT64"
          DisplayName="spice-guest-agent"/>
-      <MsiPackage SourceFile="$(var.QemuGa64MsiPath)"
+      <MsiPackage Id="qemu_ga_x64.msi" SourceFile="$(var.QemuGa64MsiPath)"
          InstallCondition="VersionNT64"
          DisplayName="qemu-guest-agent"/>
-      <MsiPackage SourceFile="$(var.QemuGa86MsiPath)"
+      <MsiPackage Id="qemu_ga_x86.msi" SourceFile="$(var.QemuGa86MsiPath)"
          InstallCondition="NOT VersionNT64"
          DisplayName="qemu-guest-agent"/>
     </Chain>
