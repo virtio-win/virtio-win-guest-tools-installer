@@ -223,19 +223,19 @@
             Impersonate="no"
             Execute="rollback">
         </CustomAction>
-        <!-- The LATE rollback twin: the same entry point re-applied near
-         the END of the rollback playback - an in-script action slated at
-         a position AFTER RemoveExistingProducts unwinds almost last of
-         everything this package scripted, so the re-apply runs after the
-         new session's own rollback unwinds (driver rollbacks, file
-         removals) and after any REP-era undoing the engine replays,
-         with the first twin (after RemoveFiles) having already re-applied
-         once against the earlier playback state.  The script pair is
-         check-then-set MAC-keyed idempotent - a double pass is harmless
-         by construction, and this one buys the settling time the first
-         twin never had.  (Sequenced OUTSIDE the
-         InstallInitialize..RemoveExistingProducts window: that window
-         must hold no in-script action, MSI error 2613.) -->
+        <!-- The LATE rollback twin: the same entry point re-applied as
+         the second, deeper playback pass - an in-script action slated
+         immediately AFTER RemoveExistingProducts runs late in the
+         rollback playback, after everything this package scripted ABOVE
+         that point has unwound (the driver rollbacks, the file
+         rollbacks, the first twin's own earlier pass).  Ordering against
+         work scripted below RemoveExistingProducts (the old product's
+         rollback-era actions) cannot be promised by authoring - the
+         pre-REP window is closed by MSI error 2613 - and is decided by
+         the interrupted-install validation's log readout instead.  The
+         script pair is check-then-set MAC-keyed idempotent - a double
+         pass is harmless by construction, and this one buys the
+         settling time the first twin never had. -->
         <CustomAction
             Id="CA_ConfigHookRollbackRestoreLate"
             BinaryRef="ConfManagementDll"

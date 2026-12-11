@@ -869,6 +869,15 @@ static HRESULT RunConfigScript(
     // machine, unlike the MSI log.  The directory step also enforces the
     // backup-directory security policy (Create-hardened / verify, with
     // the repair right owned by the capture).
+    // The ONE overwrite caveat: the shared ".restore.log" suffix means
+    // that in a rollback where BOTH twin passes run, the on-disk
+    // transcript after the machine settles belongs to the LAST pass
+    // (CREATE_ALWAYS) - the first pass's per-item detail survives only
+    // in its MSI-log tail mirror above.  The passes stay distinguishable
+    // in the MSI log: the engine's CustomActionSchedule lines name the
+    // distinct action Ids (CA_ConfigHookRollbackRestore,
+    // CA_ConfigHookRollbackRestoreLate); the shared entry point cannot
+    // name itself differently at runtime.
     hr = EnsureSecureBackupDirectory(pszJsonPath, bAllowDirRepair);
     ExitOnFailure(hr, "the backup directory could not be created or does not satisfy the security policy");
     hr = StrAllocFormatted(&pszLogPath, L"%s%s", pszJsonPath, pszLogSuffix);
@@ -948,7 +957,30 @@ static HRESULT RunConfigScript(
         hJob = NULL;
     }
 
-    ResumeThread(pi.hThread);
+    {
+        DWORD dwResumed = ResumeThread(pi.hThread);
+        if (dwResumed == (DWORD)-1)
+        {
+            // The child stays SUSPENDED without the resume - kill it
+            // right here instead of leaving the wall clock to time out
+            // an opaque, transcript-less process - and report the kill's
+            // own outcome: an incomplete cleanup gets its own log line,
+            // never a silent gap (the wall-clock discipline in
+            // TerminateScriptProcessTree).
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            LogReport(hr, L"resuming the suspended script process %u failed (error %u) - the script cannot run, terminating the never-started process",
+                pi.dwProcessId, GetLastError());
+            if (!TerminateProcess(pi.hProcess, ERROR_INSTALL_FAILURE))
+            {
+                LogReport(HRESULT_FROM_WIN32(GetLastError()),
+                    L"terminating the never-started script process %u failed (error %u) - the suspended process may be left behind; cleanup is incomplete",
+                    pi.dwProcessId, GetLastError());
+            }
+            CloseHandle(pi.hThread);
+            pi.hThread = NULL;
+            ExitFunction();
+        }
+    }
     CloseHandle(pi.hThread);
     pi.hThread = NULL;
 
@@ -1259,9 +1291,13 @@ UINT __stdcall ConfigHookRollbackRestore(
     // upgrade sessions and explicit CONSUME installs, armed-or-consume
     // consumption, best-effort failure handling.  The LATE twin
     // (installSequence.wxs, sequenced right after RemoveExistingProducts
-    // so it runs near the end of the rollback playback) re-applies once
-    // more after the devices have had every chance to settle - the
-    // double pass is harmless to the check-then-set script.
+    // so it runs late in the rollback playback, after everything this
+    // package scripted above that point has unwound) re-applies once
+    // more; second passes are harmless to the check-then-set script, and
+    // the interrupted-install validation's log readout is the evidence
+    // of what the deeper playback reaches.
+    // The .restore.log transcript is SHARED with the restore and the
+    // late twin passes - see RunConfigScript for the overwrite caveat.
     HRESULT hr = S_OK;
     UINT er = ERROR_SUCCESS;
     LPWSTR pszCustomActionData = NULL;

@@ -79,9 +79,11 @@
                  silences the pair at the command line.
                  WIX_UPGRADE_DETECTED comes from FindRelatedProducts
                  (sequence 25, first of all here); VIO_INPLACE_HOP is set
-                 by the CA_SetVioInPlaceHop classifier above, right after
+                 by the CA_DeriveInPlaceHop classifier above, right after
                  AppSearch resolves the removed product's capability
-                 marker. Both are settled well before this slot in the
+                 marker and MsiQueryFeatureState proves that product
+                 installed its network driver feature. Both are settled
+                 well before this slot in the
                  execute sequence. -->
             <Custom Action='CA_ConfigHookCapture' Before='RemoveExistingProducts' Condition="WIX_UPGRADE_DETECTED AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
             <!-- The configuration restore: the DEFERRED counterpart,
@@ -140,28 +142,34 @@
                  re-apply: scheduled immediately after
                  RemoveExistingProducts so that in the rollback playback
                  - which walks the execution sequence backwards - it runs
-                 near the END, after everything the new session scripted
-                 has been unwound (the driver rollbacks re-creating the
-                 adapter landscape, the file rollbacks, and any REP-era
-                 undo the engine replays).  The first twin above already
-                 re-applied earlier in the playback against whatever
-                 existed at that moment; this pass re-applies once the
-                 devices have had every chance to settle.  The restore
-                 script is check-then-set, MAC-keyed idempotent - proven
-                 by the field-hop double-apply runs - so the second pass
-                 is harmless when the first already succeeded ("already
-                 correct" everywhere) and is the one that lands when the
-                 adapters were recreated after the first twin's slot.
-                 Both twins consume identical arm data, so an unarmed
-                 backup stays silent in both passes.
-                 The position is deliberately OUTSIDE the
-                 InstallInitialize..RemoveExistingProducts window
-                 (in-script actions there are fatal, MSI error 2613):
-                 AFTER FindRelatedProducts/RemoveExistingProducts is the
-                 deepest legal playback position, and the arm row for
-                 this twin still runs after the capture (which is
-                 scheduled before RemoveExistingProducts), so the armed
-                 verdict is settled by then. -->
+                 after everything THIS PACKAGE scripted above
+                 RemoveExistingProducts has been unwound (the driver
+                 rollbacks, the file rollbacks, the first twin's own
+                 earlier pass).  The first twin above already re-applied
+                 against whatever existed at its playback moment; this
+                 pass re-applies once the new session's own undoing has
+                 settled.  What this authoring CANNOT promise is ordering
+                 against work scripted below RemoveExistingProducts - the
+                 old product's rollback-era actions sit deeper in the
+                 playback than any legal in-script position of this
+                 package (an in-script action between InstallInitialize
+                 and RemoveExistingProducts is fatal, MSI error 2613), so
+                 the engine may interleave them above or below this slot.
+                 The interrupted-install validation is the normative
+                 evidence for that ordering: its log readout records both
+                 twins (the engine's CustomActionSchedule lines name them
+                 distinctly) against the old product's rollback records,
+                 and whatever lands later than the late twin stays on the
+                 documented recovery path - the kept backup plus the
+                 idempotent script.  The script pair is check-then-set,
+                 MAC-keyed idempotent - proven by the field-hop
+                 double-apply runs - so the second pass is harmless when
+                 the first already succeeded, and both twins consume
+                 identical arm data, so an unarmed backup stays silent in
+                 both passes.  The arm row for this twin sits between it
+                 and RemoveExistingProducts - still after the capture
+                 (scheduled before RemoveExistingProducts), so the armed
+                 verdict is settled when the data is composed. -->
             <Custom Action='CA_ConfigHookRollbackRestoreLate' After='RemoveExistingProducts' Condition="(WIX_UPGRADE_DETECTED OR VIO_CONFIG_HOOK_CONSUME) AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
             <Custom Action='CA_SetVioConfigHookRollbackArmsLate' Before='CA_ConfigHookRollbackRestoreLate' />
             <Custom Action='CA_ScheduleReboot' After='InstallFinalize' Condition='REMOVE&lt;&gt;"ALL" AND REINSTALL&lt;&gt;"" AND REINSTALLMODE&lt;&gt;""' />
