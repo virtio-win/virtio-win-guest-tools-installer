@@ -292,7 +292,19 @@
     <ClInclude Include="stdafx.h" />
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="ConfigHook.rc" />
+    <!-- AdditionalDependencies declares input files the resource-data
+         emission itself embeds: the RCDATA entries inside ConfigHook.rc
+         pull both scripts in at rc-compile time, and without declaring
+         them as resource-step inputs an incremental build that changes
+         ONLY a script considered the .rc up to date and left the DLL
+         carrying the old embedded copy (the MSI packages the changed
+         script directly, so the installed readable copy and the
+         DLL-embedded executed copy would silently diverge).  With the
+         declaration, a script-only change rebuilds the resource object
+         and the two shipped copies stay one build-time source. -->
+    <ResourceCompile Include="ConfigHook.rc">
+      <AdditionalDependencies>..\..\Scripts\Export-NetConfig.ps1;..\..\Scripts\Restore-NetConfig.ps1</AdditionalDependencies>
+    </ResourceCompile>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="$(WixNativeCATargetsPath)" Condition=" '$(WixNativeCATargetsPath)' != '' " />
