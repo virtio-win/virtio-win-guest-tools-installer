@@ -90,6 +90,11 @@
     Server 2016 through Windows Server 2025).  No dependencies beyond
     built-in cmdlets.  Exit codes: 0 = export written, 1 = failure (no
     output file written).
+    Supported environments: English-locale Windows - the benign
+    'no matching objects found' read outcome is recognized by its
+    English message text (Invoke-CimRead); on a localized guest every
+    benign absence hard-fails the export instead of being read as
+    empty, which is visible and safe but not zero-exit.
 #>
 
 [CmdletBinding(PositionalBinding = $false)]
@@ -177,6 +182,10 @@ function Invoke-CimRead {
     # this function's own locals limited to $Context, $Query and
     # $message - a local sharing a name with a caller's variable would
     # shadow it for the query.)
+    # The no-match outcome is recognized by its ENGLISH message text;
+    # supported environments are English-locale Windows (see the NOTES)
+    # - on a localized guest a benign absence hard-fails the export
+    # instead of being read as empty, the safe direction.
     param([string]$Context, [scriptblock]$Query)
     try {
         return & $Query
