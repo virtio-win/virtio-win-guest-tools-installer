@@ -259,8 +259,11 @@ UINT __stdcall ProcessPackages(
             ExitOnFailure(hr, "failed to write shortcut path to custom uninstall action data");
 
             // An upgrade-driven removal keeps the devices and the driver
-            // store package (DevDriver::UnInstall); the decision rides the
-            // same per-package flags as REBOOT_AFTER_UNINSTALL. Clear on a
+            // store package (DevDriver::UnInstall when the source INF is
+            // still present, the CA-level keep line in Uninstall below
+            // when it is already gone - the ordinary REP ordering); the
+            // decision rides the same per-package flags as
+            // REBOOT_AFTER_UNINSTALL. Clear on a
             // true uninstall, so today's removal behavior is unchanged.
             int iUninstallFlags = iFlags;
             if (bKeepDevices)
@@ -534,7 +537,13 @@ HRESULT Install(const PCWSTR filename, bool* bReboorNeeded)
             dp->Install();
             if (bReboorNeeded != NULL)
             {
-                *bReboorNeeded = dp->IsRebootNeeded();
+                // OR-accumulate: InstallPackages runs this helper once
+                // per package, and the reboot requirement belongs to the
+                // whole pass - a later reboot-free package must not
+                // clear a request an earlier one raised (the per-model
+                // loop inside UpdateDriver accumulates the same way,
+                // per the newdev.h Remarks about several updates).
+                *bReboorNeeded |= dp->IsRebootNeeded();
             }
         }
         delete dp;
@@ -549,13 +558,48 @@ HRESULT Uninstall(const PCWSTR filename, bool* bReboorNeeded, bool bKeepDevices)
     DevDriver* dp = new DevDriver(filename);
     if (dp)
     {
-        if (dp->Init(false))
+        // A keep operation removes nothing, so it must not consume the
+        // component registry record either: DevProps::Init(false)'s
+        // fallback - which runs when the source INF is gone - seeds the
+        // object from that record and DELETES it, and a retained
+        // package whose record was consumed is unreachable to a later
+        // uninstall without the source INF. bConsumeRecord = false
+        // limits the keep path to the live INF.
+        //
+        // The ORDINARY keep arrives with the INF gone: during
+        // RemoveExistingProducts this session's RemoveFiles has already
+        // deleted the product's own INF files before the deferred
+        // uninstall CA runs, so the pre-fix code reached DevDriver's
+        // keep branch only through the record-consuming fallback (the
+        // r27 logs show the retention line printed with the DriverStore
+        // path the record seeded). With the fallback disabled, Init
+        // fails, this package is left exactly as it was, and the record
+        // survives for the later uninstall that needs it - and the
+        // keep-decision line below carries the decision out loud, in
+        // the same words DevDriver::UnInstall uses, so the
+        // field-observable evidence of the keep never depended on
+        // which path reached the decision. DevDriver's branch stays for
+        // the INF-present orderings (a re-sequenced RemoveFiles in this
+        // session's own table, or a keep driven by a route that leaves
+        // the files in place - the RESCHEDULING OF REP ITSELF does not
+        // matter, because this session's authored table always runs
+        // RemoveFiles at 3500 before the deferred CA).
+        if (dp->Init(false, !bKeepDevices))
         {
             dp->UnInstall(bKeepDevices);
             if (bReboorNeeded != NULL)
             {
-                *bReboorNeeded = dp->IsRebootNeeded();
+                // OR-accumulate across the per-package loop, like the
+                // install side: a later reboot-free package (or a keep
+                // package, whose uninstall removed nothing and whose
+                // IsRebootNeeded stays false) must not clear a request
+                // an earlier one raised.
+                *bReboorNeeded |= dp->IsRebootNeeded();
             }
+        }
+        else if (bKeepDevices)
+        {
+            LogReport(S_OK, L"%ws upgrade-driven removal: keeping the devices and the driver store package for %ws (the source INF is already gone - nothing to look up, nothing to remove) and the component record that locates it survives for the later uninstall", WFUNCTION, filename);
         }
         delete dp;
         return S_OK;
