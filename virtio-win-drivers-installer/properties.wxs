@@ -223,6 +223,26 @@
             Impersonate="no"
             Execute="rollback">
         </CustomAction>
+        <!-- The LATE rollback twin: the same entry point re-applied near
+         the END of the rollback playback - an in-script action slated at
+         a position AFTER RemoveExistingProducts unwinds almost last of
+         everything this package scripted, so the re-apply runs after the
+         new session's own rollback unwinds (driver rollbacks, file
+         removals) and after any REP-era undoing the engine replays,
+         with the first twin (after RemoveFiles) having already re-applied
+         once against the earlier playback state.  The script pair is
+         check-then-set MAC-keyed idempotent - a double pass is harmless
+         by construction, and this one buys the settling time the first
+         twin never had.  (Sequenced OUTSIDE the
+         InstallInitialize..RemoveExistingProducts window: that window
+         must hold no in-script action, MSI error 2613.) -->
+        <CustomAction
+            Id="CA_ConfigHookRollbackRestoreLate"
+            BinaryRef="ConfManagementDll"
+            DllEntry="ConfigHookRollbackRestore"
+            Impersonate="no"
+            Execute="rollback">
+        </CustomAction>
         <!-- The Type-51 "arm" rows compose the deferred CustomActionData
              at generation time:
              "<backupPath>|<overrideScriptOrEmpty>|<armedFlagOrEmpty>|<consumeFlagOrEmpty>".
@@ -249,6 +269,10 @@
         <CustomAction
             Id="CA_SetVioConfigHookRollbackArms"
             Property="CA_ConfigHookRollbackRestore"
+            Value="[CommonAppDataFolder]Virtio-Win\netconfig-backup.json|[VIO_CONFIG_HOOK_RESTORE]|[VIO_CONFIG_HOOK_ARMED]|[VIO_CONFIG_HOOK_CONSUME]" />
+        <CustomAction
+            Id="CA_SetVioConfigHookRollbackArmsLate"
+            Property="CA_ConfigHookRollbackRestoreLate"
             Value="[CommonAppDataFolder]Virtio-Win\netconfig-backup.json|[VIO_CONFIG_HOOK_RESTORE]|[VIO_CONFIG_HOOK_ARMED]|[VIO_CONFIG_HOOK_CONSUME]" />
 	<CustomAction Id="CA_ScheduleReboot"
             Property="REBOOT"

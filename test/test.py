@@ -421,6 +421,7 @@ def test_config_hook_custom_actions(get_msis):
             ("CA_ConfigHookCapture", "ConfigHookCapture"),
             ("CA_ConfigHookRestore", "ConfigHookRestore"),
             ("CA_ConfigHookRollbackRestore", "ConfigHookRollbackRestore"),
+            ("CA_ConfigHookRollbackRestoreLate", "ConfigHookRollbackRestore"),
         ):
             row = ca.get_row(action)
             assert row[2] == entry, (
@@ -454,12 +455,26 @@ def test_config_hook_custom_actions(get_msis):
         assert rollback_type & 0x100, (
             "%s: the rollback restore twin must carry the rollback flag" % msi.get_arch()
         )
+        # the LATE rollback twin: the same entry point, same execution
+        # context - the second idempotent pass that runs near the end of
+        # the rollback playback
+        rollback_late_type = int(ca.get_row("CA_ConfigHookRollbackRestoreLate")[0])
+        assert rollback_late_type & CUSTOMACTION_TYPE_IN_SCRIPT, (
+            "%s: the late rollback restore twin must be an in-script action" % msi.get_arch()
+        )
+        assert rollback_late_type & 0x800, (
+            "%s: the late rollback restore twin must run as SYSTEM" % msi.get_arch()
+        )
+        assert rollback_late_type & 0x100, (
+            "%s: the late rollback restore twin must carry the rollback flag" % msi.get_arch()
+        )
         # the Type-51 arm rows: CustomActionData = backup path + the
         # override-script slot + the armed slot + the consume slot,
-        # '|'-separated, aimed at the deferred pair
+        # '|'-separated, aimed at the deferred pair and both twins
         for arm, deferred in (
             ("CA_SetVioConfigHookArms", "CA_ConfigHookRestore"),
             ("CA_SetVioConfigHookRollbackArms", "CA_ConfigHookRollbackRestore"),
+            ("CA_SetVioConfigHookRollbackArmsLate", "CA_ConfigHookRollbackRestoreLate"),
         ):
             row = ca.get_row(arm)
             assert int(row[0]) == 51, (
@@ -521,5 +536,36 @@ def test_config_hook_sequence(get_msis):
         )
         assert int(seq.get_row("CA_SetVioConfigHookRollbackArms")[1]) < int(rollback[1]), (
             "%s: the rollback arm row must precede the twin it arms" % msi.get_arch()
+        )
+        # The LATE rollback twin: the second idempotent re-apply pass,
+        # scheduled right AFTER RemoveExistingProducts - the deepest
+        # legal playback position that stays OUTSIDE the 2613 window
+        # (an in-script action between InstallInitialize and
+        # RemoveExistingProducts is fatal on real upgrades) - so its
+        # arm row (immediate, the capture has run at that point) still
+        # sees the armed verdict, and in the backward playback it runs
+        # after everything scripted later has unwound.
+        rollback_late = seq.get_row("CA_ConfigHookRollbackRestoreLate")
+        assert rollback_late[0] == CONFIG_HOOK_RESTORE_CONDITION, (
+            "%s: the late rollback twin condition changed: %s" % (msi.get_arch(), rollback_late[0])
+        )
+        assert int(remove_existing) < int(rollback_late[1]), (
+            "%s: the late rollback twin must be scheduled after "
+            "RemoveExistingProducts (an earlier position would sit it "
+            "inside the fatal pre-REP in-script window)" % msi.get_arch()
+        )
+        assert int(rollback_late[1]) < int(restore[1]), (
+            "%s: the late rollback twin must be scheduled before the "
+            "deferred restore, so the backward rollback playback reaches "
+            "it LAST (it re-applies after the restore's own position has "
+            "long unwound)" % msi.get_arch()
+        )
+        assert int(seq.get_row("CA_SetVioConfigHookRollbackArmsLate")[1]) < int(rollback_late[1]), (
+            "%s: the late rollback arm row must precede the twin it arms" % msi.get_arch()
+        )
+        assert int(seq.get_row("CA_SetVioConfigHookRollbackArmsLate")[1]) > int(remove_existing), (
+            "%s: the late rollback arm row runs after RemoveExistingProducts, "
+            "so the capture's armed verdict (set before REP) is settled "
+            "when the data is composed" % msi.get_arch()
         )
 
