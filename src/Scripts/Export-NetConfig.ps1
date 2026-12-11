@@ -26,10 +26,10 @@
       - static (manual-origin) IPv4 and IPv6 addresses with prefix
         lengths - automatic, DHCP and link-local addresses are never
         captured, the stack re-creates them itself
-      - IPv4/IPv6 default gateway(s) with their route metrics (manually
-        configured gateways only - DHCP or router-advertisement learned
-        default routes are never captured, the stack re-learns them),
-        and the per-family interface metric
+      - IPv4/IPv6 default gateway(s) with their route metrics and their
+        store (manually configured gateways only - DHCP or
+        router-advertisement learned default routes are never captured,
+        the stack re-learns them), and the per-family interface metric
       - manually added routes (protocol NetMgmt) for IPv4 and IPv6 with
         their metrics and their store (persistent vs active-only)
       - the DNS server lists (IPv4 and IPv6) with their origin, read
@@ -44,8 +44,8 @@
     visible error that aborts the export - it never becomes a
     silently-empty field in the output file.  The output file is only
     written after every read of every adapter succeeded (staged to a
-    .tmp file and moved into place), so a failed export can never
-    truncate or degrade an existing backup either.  Fields that are
+    per-invocation temp file and moved into place), so a failed export
+    can never truncate or degrade an existing backup either.  Fields that are
     legitimately empty (no static routes, no DNS servers, ...) are
     recorded as empty lists - the difference is that their reads
     succeeded.  The one emptiness that is policy, not data - no netkvm
@@ -243,10 +243,16 @@ function Get-PersistentRouteKeys {
     # Get-NetRoute view is the active store).  The persistent store is
     # not the registry - it lives in the NetTCPIP provider and is
     # reachable through 'Get-NetRoute -PolicyStore PersistentStore'.
-    # Persistent-store entries may carry no interface binding at all,
-    # so the only stable identity is the (DestinationPrefix, NextHop)
-    # pair.  A failure here fails the export: without the store view
-    # every route's store class would be a guess.
+    # The identity of a persistent entry is scoped to the INTERFACE it
+    # belongs to: the keys are InterfaceIndex + (DestinationPrefix,
+    # NextHop).  A machine-wide (prefix, next hop) key would let NIC
+    # A's persistent route to a prefix classify NIC B's active-only
+    # route to the same prefix as 'Persistent' (cross-keying) - the
+    # store of a route is a property of the adapter that carries it,
+    # never of the machine.  On-link next hops stay normalized per
+    # entry by ConvertTo-RouteKey.
+    # A failure here fails the export: without the store view every
+    # route's store class would be a guess.
     param([string]$Context)
     $persistent = ConvertTo-Array -Value (Invoke-CimRead -Context "$Context (persistent route store, Get-NetRoute -PolicyStore PersistentStore)" -Query {
         Get-NetRoute -PolicyStore PersistentStore -ErrorAction Stop
@@ -255,7 +261,8 @@ function Get-PersistentRouteKeys {
     foreach ($route in $persistent) {
         $prefix = "$($route.DestinationPrefix)"
         if ($prefix) {
-            $keys[(ConvertTo-RouteKey -Prefix $prefix -NextHop "$($route.NextHop)")] = $true
+            $keys[("$([int]$route.InterfaceIndex)|" +
+                (ConvertTo-RouteKey -Prefix $prefix -NextHop "$($route.NextHop)"))] = $true
         }
     }
     return $keys
@@ -325,15 +332,19 @@ function Export-AddressFamily {
             }
         })
 
-    # Default gateway(s) with metrics: the MANUALLY CONFIGURED default
-    # routes of this adapter - protocol NetMgmt, the marker of 'route
-    # add' / netsh / New-NetRoute / a statically configured gateway.  A
-    # default route learned from DHCP or a router advertisement is NOT
-    # captured: it is re-learned on its own once the interface
-    # re-connects, and pinning it as a static route would survive
-    # reboots and stop tracking its source.  (The Protocol field is
-    # recorded so the restore can defend against backups that carry a
-    # learned route anyway.)
+    # Default gateway(s) with metrics and store: the MANUALLY CONFIGURED
+    # default routes of this adapter - protocol NetMgmt, the marker of
+    # 'route add' / netsh / New-NetRoute / a statically configured
+    # gateway.  A default route learned from DHCP or a router
+    # advertisement is NOT captured: it is re-learned on its own once
+    # the interface re-connects, and pinning it as a static route would
+    # survive reboots and stop tracking its source.  (The Protocol field
+    # is recorded so the restore can defend against backups that carry a
+    # learned route anyway.)  The STORE is recorded like a static
+    # route's: an active-only manual default route (e.g. 'route add
+    # 0.0.0.0 mask 0.0.0.0 <gw>', no -p) must restore active-only, not
+    # be pinned into the persistent store where the next reboot would
+    # keep what the source machine had thrown away.
     $defaultRoutes = ConvertTo-Array -Value (Invoke-CimRead -Context "$context (Get-NetRoute $defaultPrefix)" -Query {
         Get-NetRoute -InterfaceIndex $Adapter.ifIndex -DestinationPrefix $defaultPrefix -ErrorAction Stop
     })
@@ -341,10 +352,12 @@ function Export-AddressFamily {
         Where-Object { "$($_.Protocol)" -eq 'NetMgmt' } |
         Sort-Object NextHop |
         ForEach-Object {
+            $gwKey = ConvertTo-RouteKey -Prefix $defaultPrefix -NextHop "$($_.NextHop)"
             [PSCustomObject]@{
                 NextHop     = "$($_.NextHop)"
                 RouteMetric = [int]$_.RouteMetric
                 Protocol    = "$($_.Protocol)"
+                Store       = $(if ($PersistentKeys.ContainsKey("$([int]$Adapter.ifIndex)|$gwKey")) { 'Persistent' } else { 'Active' })
             }
         })
 
@@ -389,9 +402,13 @@ function Export-AddressFamily {
     # autoconfigured routes are never protocol NetMgmt and are never
     # captured - the TCP/IP stack re-creates them from the address
     # configuration itself.  Each route's store: persistent (present in
-    # the persistent store, survives reboots - 'route add -p') or
-    # active-only (present in the active store alone - 'route add'
-    # without -p; gone after the next reboot by design).
+    # the persistent store for THIS interface, survives reboots -
+    # 'route add -p') or active-only (present in the active store alone -
+    # 'route add' without -p; gone after the next reboot by design).
+    # The persistent-membership key is interface-scoped exactly like
+    # the gateway classification above: another adapter's persistent
+    # route to the same prefix must never classify this adapter's
+    # active-only route as persistent.
     $routes = ConvertTo-Array -Value (Invoke-CimRead -Context "$context (Get-NetRoute -Protocol NetMgmt)" -Query {
         Get-NetRoute -InterfaceIndex $Adapter.ifIndex -AddressFamily $AddressFamily -Protocol NetMgmt -ErrorAction Stop
     })
@@ -404,7 +421,7 @@ function Export-AddressFamily {
                 DestinationPrefix = "$($_.DestinationPrefix)"
                 NextHop           = "$($_.NextHop)"
                 RouteMetric       = [int]$_.RouteMetric
-                Store             = $(if ($PersistentKeys.ContainsKey($key)) { 'Persistent' } else { 'Active' })
+                Store             = $(if ($PersistentKeys.ContainsKey("$([int]$Adapter.ifIndex)|$key")) { 'Persistent' } else { 'Active' })
             }
         })
 
@@ -512,6 +529,16 @@ try {
     Write-Host "EXPORT FAILED: -Path '$Path' is not a valid file path: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
+# The backup destination must be a FILE path.  An existing DIRECTORY
+# there is a hard, visible failure BEFORE anything is captured:
+# Move-Item would otherwise MOVE the staging file INTO the directory
+# and report success, leaving a "published" backup that no restore can
+# ever read at the declared -Path (and an existing directory cannot be
+# replaced by a file at all).
+if (Test-Path -LiteralPath $Path -PathType Container) {
+    Write-Host "EXPORT FAILED: -Path '$Path' is an existing directory - the backup must be a file path (a directory cannot house the backup file itself)." -ForegroundColor Red
+    exit 1
+}
 
 Write-Banner 'Export-NetConfig: netkvm network configuration export'
 Write-Host "  Output file : $Path"
@@ -574,14 +601,31 @@ if ($parent -and -not (Test-Path -LiteralPath $parent)) {
     }
 }
 
-# Staged write: the JSON is serialized and written to <target>.tmp and
-# only a fully written, successfully re-parsed file is moved into place,
-# so a failed write can never truncate an existing backup.
+# Staged write: the JSON is serialized into a per-invocation staging
+# file next to the target and only a fully written, successfully
+# re-parsed file is moved into place, so a failed write can never
+# truncate an existing backup.
+# The staging name carries a fresh GUID: the fixed '<target>.tmp' name
+# let two concurrent exports - a manual run and the installer's
+# capture, the canonical default path is shared deliberately - collide
+# on one file: the first export could validate and publish what the
+# second had just written, leaving the second with no staging file at
+# all.  The GUID makes the name per-invocation, and the staging file
+# is created EXCLUSIVELY (New-Item errors when the name already
+# exists), so even a once-in-a-guid collision is a loud failure
+# instead of a silent overwrite.  Only this invocation's staging file
+# is cleaned up on failure.
+$stagingParent = Split-Path -Parent $Path
+if (-not $stagingParent) { $stagingParent = '.' }
 $json = $document | ConvertTo-Json -Depth 8
-$tmpPath = "$Path.tmp"
+$tmpPath = Join-Path $stagingParent ("{0}.{1}.tmp" -f [System.IO.Path]::GetFileName($Path), [guid]::NewGuid().ToString('N'))
 try {
+    $null = New-Item -ItemType File -Path $tmpPath -ErrorAction Stop
     Set-Content -LiteralPath $tmpPath -Value $json -Encoding UTF8 -ErrorAction Stop
     $null = Get-Content -LiteralPath $tmpPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    # File-only replacement: -Force overwrites an existing backup
+    # FILE; the destination-cannot-be-a-directory case was rejected up
+    # front (a directory would silently swallow the staging file).
     Move-Item -LiteralPath $tmpPath -Destination $Path -Force -ErrorAction Stop
 } catch {
     Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
