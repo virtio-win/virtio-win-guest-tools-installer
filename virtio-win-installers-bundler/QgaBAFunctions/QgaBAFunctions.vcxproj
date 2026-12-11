@@ -18,14 +18,17 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <ConfigurationType Condition="'$(QgaBAFunctionsTests)' == 'true'">Application</ConfigurationType>
     <PlatformToolset>v143</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
-    <OutDir>$(MSBuildThisFileDirectory)bin\$(Platform)\$(Configuration)\</OutDir>
-    <IntDir>$(MSBuildThisFileDirectory)obj\$(Platform)\$(Configuration)\</IntDir>
+    <TestSubdirectory Condition="'$(QgaBAFunctionsTests)' == 'true'">tests\</TestSubdirectory>
+    <OutDir>$(MSBuildThisFileDirectory)bin\$(Platform)\$(Configuration)\$(TestSubdirectory)</OutDir>
+    <IntDir>$(MSBuildThisFileDirectory)obj\$(Platform)\$(Configuration)\$(TestSubdirectory)</IntDir>
     <TargetName>QgaBAFunctions</TargetName>
+    <TargetName Condition="'$(QgaBAFunctionsTests)' == 'true'">QgaBAFunctionsTests</TargetName>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -36,12 +39,13 @@
       <PreprocessorDefinitions>WIN32;_WINDOWS;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
-      <ModuleDefinitionFile>$(MSBuildThisFileDirectory)QgaBAFunctions.def</ModuleDefinitionFile>
+      <ModuleDefinitionFile Condition="'$(QgaBAFunctionsTests)' != 'true'">$(MSBuildThisFileDirectory)QgaBAFunctions.def</ModuleDefinitionFile>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="QgaBAFunctions.cpp" />
+    <ClCompile Include="..\..\test\QgaBAFunctions\QgaBAFunctionsTests.cpp" Condition="'$(QgaBAFunctionsTests)' == 'true'" />
     <None Include="QgaBAFunctions.def" />
     <PackageReference Include="WixToolset.WixStandardBootstrapperApplicationFunctionApi" Version="6.0.2" />
   </ItemGroup>
