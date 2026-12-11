@@ -10,6 +10,8 @@ Project("{930C7802-8A8C-48F9-8165-68863BCCD9DD}") = "virtio-win-installers-bundl
 		{8B3D5580-3C4F-4D3B-B247-9F6BE6B3E2A5} = {8B3D5580-3C4F-4D3B-B247-9F6BE6B3E2A5}
 	EndProjectSection
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "QgaBAFunctions", "virtio-win-installers-bundler\QgaBAFunctions\QgaBAFunctions.vcxproj", "{734FB70B-5C26-42A0-8A1C-51690932AA16}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -18,6 +20,14 @@ Global
 		Release|x86 = Release|x86
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{734FB70B-5C26-42A0-8A1C-51690932AA16}.Debug|x86.ActiveCfg = Debug|Win32
+		{734FB70B-5C26-42A0-8A1C-51690932AA16}.Debug|x86.Build.0 = Debug|Win32
+		{734FB70B-5C26-42A0-8A1C-51690932AA16}.Debug|x64.ActiveCfg = Debug|x64
+		{734FB70B-5C26-42A0-8A1C-51690932AA16}.Debug|x64.Build.0 = Debug|x64
+		{734FB70B-5C26-42A0-8A1C-51690932AA16}.Release|x86.ActiveCfg = Release|Win32
+		{734FB70B-5C26-42A0-8A1C-51690932AA16}.Release|x86.Build.0 = Release|Win32
+		{734FB70B-5C26-42A0-8A1C-51690932AA16}.Release|x64.ActiveCfg = Release|x64
+		{734FB70B-5C26-42A0-8A1C-51690932AA16}.Release|x64.Build.0 = Release|x64
 		{8B3D5580-3C4F-4D3B-B247-9F6BE6B3E2A5}.Debug|x64.ActiveCfg = Debug|x64
 		{8B3D5580-3C4F-4D3B-B247-9F6BE6B3E2A5}.Debug|x64.Build.0 = Debug|x64
 		{8B3D5580-3C4F-4D3B-B247-9F6BE6B3E2A5}.Debug|x86.ActiveCfg = Debug|x86
