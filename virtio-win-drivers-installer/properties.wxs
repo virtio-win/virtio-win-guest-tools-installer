@@ -174,12 +174,16 @@
              - An EXPORT replacement that exits 0 must have WRITTEN the
                -Path backup file by the time it exits. The capture arms
                this hop's restore only on evidence the file was produced
-               by THIS run (its write time must fall inside the
-               capture's execution window, ConfigHook.cpp): an override
-               that exits 0 without writing -Path leaves any
-               pre-existing backup un-armed and fails the capture, so
-               the check policy can stop the upgrade before removal
-               instead of restoring a stale configuration.
+               by THIS run: before the replacement runs, any pre-existing
+               backup at the canonical path is moved aside (kept at
+               <canonical>.previous for manual recovery - a clock-free
+               identity proof, ConfigHook.cpp: what exists at the
+               canonical path after an exit-0 replacement can only be
+               this run's product). An override that exits 0 without
+               writing -Path therefore finds the canonical path empty,
+               leaves it un-armed and fails the capture, so the check
+               policy can stop the upgrade before removal instead of
+               restoring a stale configuration.
              - A RESTORE replacement must be safe to RE-RUN: a rollback
                that reaches both rollback rows invokes the same
                replacement twice (the second pass runs late in the

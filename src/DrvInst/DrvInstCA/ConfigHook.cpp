@@ -73,14 +73,6 @@ static const DWORD CONFIG_HOOK_TRANSCRIPT_MAX_BYTES = 256 * 1024;
 // real playback can consume and keep exceptional debris finite.
 static const DWORD CONFIG_HOOK_TRANSCRIPT_ROTATION_ATTEMPTS = 8;
 
-// The capture-freshness gate's backward slack, in 100 ns ticks: file
-// systems with coarse (2 s, FAT-family) write-time resolution can stamp
-// a legitimately fresh write slightly below the moment the capture
-// process started.  The gate separates a write made by THIS run from
-// one left standing by an earlier run - minutes or more apart by
-// construction - so two seconds of slack cost it nothing.
-static const ULONGLONG CONFIG_HOOK_FRESHNESS_SLACK_100NS = 2ull * 1000 * 1000 * 10;
-
 // The embedded-script resource ids live in ConfigHookResourceIds.h, shared
 // with ConfigHook.rc so the .rc and the FindResourceW lookup can never
 // drift apart (and numeric ids sidestep rc.exe's non-uniform handling of
@@ -649,6 +641,16 @@ static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath, HAN
     LPBYTE pbReadback = NULL;
     BYTE rgbExpected[32] = {};
     BYTE rgbActual[32] = {};
+    // OWNERSHIP of the derived .ps1 path: set TRUE only after the
+    // exclusive CREATE_NEW below actually created the file.  A failing
+    // extraction must delete only what this invocation created - the
+    // collision branch aborts precisely because SOMETHING ELSE lives
+    // at that path, and deleting a file this launcher did not acquire
+    // would destroy another principal's content in the name of
+    // cleanup.  The .tmp placeholder below is different: it is our
+    // OWN reservation from GetTempFileNameW in every path, and its
+    // cleanup stays unconditional.
+    bool bAcquiredScriptFile = false;
 
     // The module handle from an address inside THIS DLL: the Binary table
     // streams custom-action DLLs to a service-owned temp file with an
@@ -751,6 +753,10 @@ static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath, HAN
         }
         ExitOnWin32Error(er, hr, "failed to create the temp script file exclusively");
     }
+    // The script file is OURS from this point on: created by this
+    // invocation, exclusively, milliseconds after its name was
+    // reserved.  Every later failure path may delete it.
+    bAcquiredScriptFile = true;
     // The real script file exists now - GetTempFileNameW's zero-byte
     // .tmp placeholder is redundant and is removed while the unique base
     // is still claimed by the open handle (belt and braces against a
@@ -879,10 +885,15 @@ LExit:
     // belongs to the caller (RunConfigScript closes the pin and deletes
     // the file after the invoked script exits) and the placeholder is
     // already gone. Re-deleting an already-removed file is a harmless
-    // no-op.
+    // no-op.  The .ps1 deletion is gated on OWNERSHIP: a failed
+    // extraction that never created the .ps1 - the collision abort
+    // above, an access-denied create, a failure before the create even
+    // ran - must not delete whatever ANOTHER principal left at the
+    // derived path; the .tmp placeholder was this invocation's own
+    // reservation in every path and is always cleaned.
     if (FAILED(hr))
     {
-        if (wzTempFile[0] != L'\0')
+        if (bAcquiredScriptFile && wzTempFile[0] != L'\0')
         {
             DeleteFileW(wzTempFile);
         }
@@ -1563,11 +1574,11 @@ UINT __stdcall ConfigHookCapture(
     LPWSTR pszOverride = NULL;
     // Declared with the locals (a mid-function initialization after an
     // Exit* jump earns C4533): whether this run drives an override
-    // export script, and the moment the capture child is about to be
-    // spawned - the freshness gate at the arming step compares the
-    // produced backup's write time against it.
+    // export script, and - on that path - where any pre-existing
+    // backup was moved aside TO, so the run-identity proof below can
+    // name the recovery copy in its own narration.
     BOOL bOverrideExport = FALSE;
-    FILETIME ftCaptureStart = {};
+    LPWSTR pszPreviousBackup = NULL;
 
     hr = WcaInitialize(hInstall, "ConfigHookCapture");
     ExitOnFailure(hr, "Failed to initialize ConfigHookCapture");
@@ -1606,15 +1617,59 @@ UINT __stdcall ConfigHookCapture(
 
     LogReport(S_OK, L"capturing the network configuration into '%s' before the old product is removed", pszJsonPath);
 
-    // The moment the capture child is about to be spawned: the
-    // freshness gate below proves, for an OVERRIDE capture, that the
-    // backup file it finds was WRITTEN BY THIS RUN and not left standing
-    // by an earlier session.  (Also the -AllowEmpty input: the switch
-    // rides along ONLY with the built-in export - a NIC-less machine is
-    // a clean empty capture, never a failed one - and the capture writes
-    // the file, so a missing backup is NOT tolerated on this side.)
+    // The moment the capture child is about to be spawned.  (The
+    // -AllowEmpty input: the switch rides along ONLY with the built-in
+    // export - a NIC-less machine is a clean empty capture, never a
+    // failed one - and the capture writes the file, so a missing backup
+    // is NOT tolerated on this side.)
     bOverrideExport = (pszOverride != NULL && *pszOverride != L'\0');
-    GetSystemTimeAsFileTime(&ftCaptureStart);
+    if (bOverrideExport)
+    {
+        // THE RUN-IDENTITY PREPARATION (an override capture only): a
+        // backup left at the canonical path by an earlier session must
+        // never be able to pose as THIS run's product - that is the
+        // stale-arming this guard exists to prevent.  The old gate
+        // compared wall-clock write times, and a clock correction
+        // (domain sync, manual set) makes wall-clock proof fold both
+        // ways at once: a backward step can drop a stale file's
+        // timestamp inside the window - arming a pre-existing backup
+        // as if this run produced it - while a legitimate this-run
+        // write can read as predating the capture - failing a capture
+        // that did its job.  The identification here is by
+        // CONSTRUCTION and clock-free: any pre-existing backup is MOVED
+        // ASIDE (kept, not deleted - the immediately-previous capture
+        // stays available for manual recovery), so the canonical path
+        // holds nothing when the override starts, and whatever sits
+        // there after an exit 0 can only be this run's product.  A
+        // move that cannot be made fails the capture LOUDLY before
+        // anything else runs: no proof, no arming - the same
+        // consequence the stale file itself would earn.
+        WIN32_FILE_ATTRIBUTE_DATA fadExisting = {};
+        if (GetFileAttributesExW(pszJsonPath, GetFileExInfoStandard, &fadExisting))
+        {
+            hr = StrAllocFormatted(&pszPreviousBackup, L"%s.previous", pszJsonPath);
+            ExitOnFailure(hr, "failed to compose the moved-aside backup path");
+            if (!MoveFileExW(pszJsonPath, pszPreviousBackup, MOVEFILE_REPLACE_EXISTING))
+            {
+                DWORD wErr = GetLastError();
+                LogReport(E_FAIL, L"the pre-existing backup at '%s' could not be moved aside to '%s' (error %u: %s) - an override capture cannot prove what it finds at the canonical path, so the restore is NOT armed and the capture is failed", pszJsonPath, pszPreviousBackup, wErr, GetErrorString(wErr));
+                ExitFunction1(hr = E_FAIL);
+            }
+            LogReport(S_OK, L"the pre-existing backup at '%s' was moved aside to '%s' (kept for manual recovery) so this override run can prove the backup it arms is its own product", pszJsonPath, pszPreviousBackup);
+        }
+        else
+        {
+            DWORD wErr = GetLastError();
+            if (wErr != ERROR_FILE_NOT_FOUND)
+            {
+                LogReport(E_FAIL, L"the canonical backup path '%s' could not be inspected (error %u: %s) - an override capture cannot prove what it finds there, so the restore is NOT armed and the capture is failed", pszJsonPath, wErr, GetErrorString(wErr));
+                ExitFunction1(hr = E_FAIL);
+            }
+            // The path holds no backup - the ordinary fresh case: the
+            // override starts from a provably empty canonical path.
+            LogReport(S_OK, L"the canonical backup path '%s' holds no backup - an override run from an empty path can prove whatever it arms is its own product", pszJsonPath);
+        }
+    }
 
     hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_EXPORT_RESOURCE_ID,
         FALSE,
@@ -1639,44 +1694,30 @@ UINT __stdcall ConfigHookCapture(
     // "Verifiably produced" has TWO parts, and each is enforced where it
     // can actually fire:
     //   - The built-in export either writes the canonical -Path file or
-    //     exits nonzero (its staged publication always lands inside this
-    //     run's execution window) - its OWN fresh write is the evidence,
-    //     and the existence check below is the whole gate it needs.
+    //     exits nonzero - its OWN write is the evidence, and the
+    //     existence check below is the whole gate it needs.
     //   - An OVERRIDE script that exits 0 without writing -Path - a
-    //     contract violation the built-in cannot produce - used to arm
+    //     contract violation the built-in cannot produce - would arm
     //     a stale pre-existing backup exclusively by existing.  The
-    //     freshness gate below requires run-produced evidence: the
-    //     file's last-write time must fall inside this capture's
-    //     execution window (at or after the capture start captured
-    //     above, with the coarse-filesystem slack).  A stale file fails
-    //     the gate, is NOT armed, and fails the capture so the check
-    //     policy can stop the removal - exactly like the no-file case,
-    //     because in both worlds the export produced no backup this
-    //     run; under the ignore policy the upgrade then continues with
-    //     the restore unarmed and the stale file left alone (explicit
-    //     VIO_CONFIG_HOOK_CONSUME remains the operator's own path).
+    //     run-identity preparation above took the stale file OUT of
+    //     the canonical path before the override ran, so the
+    //     existence check below is proof by construction: an existing
+    //     backup after an exit 0 can only be this run's product.  The
+    //     no-file case - which is exactly what a write-nothing
+    //     override produces - fails the capture so the check policy
+    //     can stop the removal; under the ignore policy the upgrade
+    //     continues with the restore unarmed and the moved-aside file
+    //     left alone (explicit VIO_CONFIG_HOOK_CONSUME remains the
+    //     operator's own path).
     if (ConfigHookFileExists(pszJsonPath))
     {
         if (bOverrideExport)
         {
-            WIN32_FILE_ATTRIBUTE_DATA fad = {};
-            if (!GetFileAttributesExW(pszJsonPath, GetFileExInfoStandard, &fad))
-            {
-                LogReport(E_FAIL, L"the backup file '%s' exists but its write time could not be read (error %u) - it cannot be proven to be this run's product, the restore is NOT armed and the capture is failed", pszJsonPath, GetLastError());
-                ExitFunction1(hr = E_FAIL);
-            }
-            ULARGE_INTEGER ulWrite = {};
-            ULARGE_INTEGER ulStart = {};
-            ulWrite.LowPart = fad.ftLastWriteTime.dwLowDateTime;
-            ulWrite.HighPart = fad.ftLastWriteTime.dwHighDateTime;
-            ulStart.LowPart = ftCaptureStart.dwLowDateTime;
-            ulStart.HighPart = ftCaptureStart.dwHighDateTime;
-            if ((ULONGLONG)(ulWrite.QuadPart + CONFIG_HOOK_FRESHNESS_SLACK_100NS) < (ULONGLONG)ulStart.QuadPart)
-            {
-                LogReport(E_FAIL, L"the override capture exited 0, and a backup file exists at '%s', but its write time predates this capture - it was NOT produced by this run and is not armed. An export override that exits 0 must have written the -Path backup by then (properties.wxs); a stale pre-existing backup is never consumed by this session's restore", pszJsonPath);
-                ExitFunction1(hr = E_FAIL);
-            }
-            LogReport(S_OK, L"the backup at '%s' was written by this capture run (its write time falls inside this run's execution window) and is eligible to arm the restore", pszJsonPath);
+            // pszPreviousBackup is NULL only in the world where the
+            // preparation found no pre-existing backup to move - the
+            // fresh-path line covers that case's narration.
+            LogReport(S_OK, L"the backup at '%s' was written by this capture run (the canonical path held no backup when the override started%s) and is eligible to arm the restore", pszJsonPath,
+                (pszPreviousBackup != NULL) ? L" - the earlier one was moved aside" : L"");
         }
         hr = WcaSetProperty(L"VIO_CONFIG_HOOK_ARMED", L"1");
         ExitOnFailure(hr, "failed to set the VIO_CONFIG_HOOK_ARMED property");
@@ -1701,6 +1742,7 @@ LExit:
     ReleaseStr(pszProgramData);
     ReleaseStr(pszJsonPath);
     ReleaseStr(pszOverride);
+    ReleaseStr(pszPreviousBackup);
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
     return WcaFinalize(er);
 }
