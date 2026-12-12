@@ -320,12 +320,23 @@ function Test-BackupValue {
             if ($null -eq $Value -or -not ($Value -is [bool])) { return 'a boolean' }
         }
         'dhcp' {
-            # The writer emits 'Enabled' / 'Disabled', or null for an
-            # IPv6-absent family.  Anything else is damage: the restore
-            # treats every non-'Enabled' value as 'Disabled', so a
-            # tampered token would silently switch an interface's mode.
+            # The writer emits 'Enabled' / 'Disabled' for a PRESENT
+            # family, or null for an absent family (the exporter's
+            # absent-family template).  Used only for the absent-family
+            # records, where null is the writer's exact shape.
             if ($null -ne $Value -and (-not ($Value -is [string]) -or (@('Enabled', 'Disabled') -notcontains $Value))) {
                 return "exactly 'Enabled' or 'Disabled' (or null)"
+            }
+        }
+        'dhcp-present' {
+            # A PRESENT family must carry an explicit mode token - the
+            # writer always emits one (a null here is damage or foreign
+            # data), and the restore's mode reconciliation treats every
+            # non-'Enabled' value as 'Disabled': a null that slipped
+            # through would silently switch a DHCP interface to static
+            # and report it a success.
+            if ($null -eq $Value -or -not ($Value -is [string]) -or (@('Enabled', 'Disabled') -notcontains $Value)) {
+                return "exactly 'Enabled' or 'Disabled'"
             }
         }
         'store' {
@@ -373,10 +384,22 @@ function Test-BackupShape {
                     Fail-Restore "$where ($mac) is missing the '$family.$field' field - not a valid Export-NetConfig.ps1 v1 backup."
                 }
             }
-            foreach ($check in @(@('Present', 'bool'), @('Dhcp', 'dhcp'), @('DnsStatic', 'bool'))) {
+            foreach ($check in @(@('Present', 'bool'), @('DnsStatic', 'bool'))) {
                 $problem = Test-BackupValue -Value $familyObject.($check[0]) -Kind $check[1]
                 if ($problem) { Fail-Restore "$where ($mac): '$family.$($check[0])' is not $problem - not a valid Export-NetConfig.ps1 v1 backup." }
             }
+            # Dhcp is validated PRESENT-CONDITIONALLY, not with the
+            # field loop above: an ABSENT family's record legitimately
+            # carries null (the exporter's absent-family template), a
+            # PRESENT family's record must carry an explicit
+            # 'Enabled'/'Disabled' token - the writer always emits one,
+            # and the restore's mode reconciliation would treat a null
+            # as 'Disabled' and silently switch a DHCP interface to
+            # static while reporting success ('dhcp-present').
+            $dhcpKind = 'dhcp'
+            if ([bool]$familyObject.Present) { $dhcpKind = 'dhcp-present' }
+            $problem = Test-BackupValue -Value $familyObject.Dhcp -Kind $dhcpKind
+            if ($problem) { Fail-Restore "$where ($mac): '$family.Dhcp' is not $problem - not a valid Export-NetConfig.ps1 v1 backup." }
             # A recorded-absent family must be EMPTY: the exporter's
             # absent-family template (an IPv6 interface that does not
             # exist) carries Present=false and four empty lists, so any
@@ -493,6 +516,22 @@ function Test-BackupShape {
 # Per-step restore operations (all check-then-set, all per-item)
 # ---------------------------------------------------------------------------
 
+function Test-NamePatternUnsafe {
+    # True when a connection name contains PowerShell wildcard
+    # metacharacters.  Every Net*Networking cmdlet's -Name parameter is
+    # a PATTERN ('Ethernet [1]' matches 'Ethernet 1'), so a name with
+    # these characters can target a DIFFERENT adapter than the one this
+    # restore matched by MAC.  Reads in this script are immune (they
+    # compare row Name property values by exact string equality); every
+    # WRITE that names an adapter is refused loudly instead of becoming
+    # a pattern write - the operator renames the adapter by hand and
+    # re-runs (idempotent).  Connection names are unique, and Windows'
+    # default names never carry these characters; the guard exists for
+    # the bracketed-name worlds this mechanism can itself restore.
+    param([string]$Name)
+    return ("$Name" -match '[\[\*\?]')
+}
+
 function Restore-ConnectionName {
     param($Saved, $Current)
     $scope = "$($Saved.MacAddress) connection name"
@@ -500,11 +539,19 @@ function Restore-ConnectionName {
     try {
         if ("$($Current.Name)" -eq $savedName) {
             Add-Result 'ALREADY' $scope "already '$savedName'"
-        } else {
-            $oldName = "$($Current.Name)"
-            Rename-NetAdapter -Name $oldName -NewName $savedName -ErrorAction Stop
-            Add-Result 'OK' $scope "renamed '$oldName' -> '$savedName'"
+            return
         }
+        $oldName = "$($Current.Name)"
+        if (Test-NamePatternUnsafe -Name $oldName) {
+            Add-Result 'FAIL' $scope "the adapter's current connection name '$oldName' contains wildcard metacharacters, and Rename-NetAdapter's -Name is a pattern - refusing the rename rather than risking another adapter. Rename the adapter - or the backup's ConnectionName - by hand to a name without [ ] * ? and re-run (the restore is idempotent, and it renames toward the saved name first: the saved name itself must be metacharacter-free for this item to converge)."
+            return
+        }
+        # A metacharacter-free name can only match itself (connection
+        # names are unique), so the -Name form below is an identity
+        # selector in this branch - verified semantics, no pattern
+        # risk.  -NewName is a literal value, never a pattern.
+        Rename-NetAdapter -Name $oldName -NewName $savedName -ErrorAction Stop
+        Add-Result 'OK' $scope "renamed '$oldName' -> '$savedName'"
     } catch {
         Add-Result 'FAIL' $scope "Rename-NetAdapter failed: $($_.Exception.Message)"
     }
@@ -512,9 +559,19 @@ function Restore-ConnectionName {
 
 function Restore-Bindings {
     param($Saved, $Current)
-    # Uses the adapter's CURRENT name (re-resolved by MAC after the
-    # rename step, so a failed rename does not break the bindings).
+    # Identity, never pattern: -Name on Get/Set-NetAdapterBinding is a
+    # WILDCARD pattern, so a connection name containing '[' or ']' can
+    # select a DIFFERENT adapter - the read would verify and the write
+    # apply the saved binding state on the wrong NIC.  The NetAdapter
+    # module's binding cmdlets (unlike the NetTCPIP family this script
+    # otherwise uses) expose NO interface-index parameter, so the read
+    # lists the component's rows for all adapters and picks THE row
+    # whose Name string EQUALS the matched adapter's current
+    # (MAC-re-resolved) name - a string comparison, never a match -
+    # and the write refuses (Test-NamePatternUnsafe) when that name
+    # could pattern-match anything but itself.
     $name = "$($Current.Name)"
+    $allowWrite = -not (Test-NamePatternUnsafe -Name $name)
     $savedBindings = ConvertTo-List -Value $Saved.Bindings
     foreach ($binding in $savedBindings) {
         $component = "$($binding.ComponentID)"
@@ -522,20 +579,24 @@ function Restore-Bindings {
         $scope = "$($Saved.MacAddress) binding $component"
         try {
             $state = Invoke-CimRead -Query {
-                Get-NetAdapterBinding -Name $name -ComponentID $component -ErrorAction Stop
+                Get-NetAdapterBinding -ComponentID $component -ErrorAction Stop
             }
             if ($null -eq $state) {
-                Add-Result 'FAIL' $scope "the component is not offered on this adapter (Get-NetAdapterBinding returned nothing) - its state cannot be verified or applied"
+                Add-Result 'FAIL' $scope "the component is not offered on this machine (Get-NetAdapterBinding returned nothing) - its state cannot be verified or applied"
                 continue
             }
-            $stateArray = ConvertTo-Array -Value $state
-            if ($stateArray.Count -ne 1) {
-                Add-Result 'FAIL' $scope "expected exactly one binding state object, got $($stateArray.Count) - the component state cannot be verified or applied"
+            $own = @((ConvertTo-Array -Value $state) | Where-Object { "$($_.Name)" -eq $name })
+            if ($own.Count -ne 1) {
+                Add-Result 'FAIL' $scope "expected exactly one binding state row for the exact connection name '$name', got $($own.Count) - the component state cannot be verified or applied"
                 continue
             }
-            if ([bool]$stateArray[0].Enabled -eq $wanted) {
+            if ([bool]$own[0].Enabled -eq $wanted) {
                 Add-Result 'ALREADY' $scope ("already {0}" -f $(if ($wanted) { 'enabled' } else { 'disabled' }))
             } else {
+                if (-not $allowWrite) {
+                    Add-Result 'FAIL' $scope "the adapter's current connection name '$name' contains wildcard metacharacters, and Set-NetAdapterBinding's -Name is a pattern - refusing the write rather than risking another adapter. Rename the adapter - or the backup's ConnectionName - by hand to a name without [ ] * ? and re-run (the restore is idempotent, but it renames toward the saved name first: that name itself must be metacharacter-free for these items to converge)."
+                    continue
+                }
                 Set-NetAdapterBinding -Name $name -ComponentID $component -Enabled $wanted -ErrorAction Stop
                 Add-Result 'OK' $scope ("set {0}" -f $(if ($wanted) { 'enabled' } else { 'disabled' }))
             }
@@ -616,15 +677,33 @@ function Restore-StaticAddresses {
             $currentArray = ConvertTo-Array -Value (Invoke-CimRead -Query {
                 Get-NetIPAddress -InterfaceIndex $if -IPAddress $ip -ErrorAction Stop
             })
-            $exact = @($currentArray | Where-Object { [int]$_.PrefixLength -eq $prefixLength })
+            # ALREADY requires an exact MANUAL match: origin as well as
+            # prefix length.  The backup only ever contains manual
+            # addresses (the exporter captures manual-origin ones
+            # alone), so an address that merely coincides with the
+            # saved one but is DHCP/lease-provided there now is NOT the
+            # saved item restored - reporting it ALREADY would claim a
+            # restoration a later lease could silently remove.  Such a
+            # coinciding non-manual copy flows on into the removal and
+            # re-creation below instead, which installs the saved
+            # manual address (the post-write verification then
+            # re-establishes and verifies the saved DHCP mode, so the
+            # end state is the backed-up one - manual address present,
+            # mode as saved).
+            $exact = @($currentArray | Where-Object {
+                ([int]$_.PrefixLength -eq $prefixLength) -and
+                ("$($_.PrefixOrigin)" -eq 'Manual')
+            })
             if ($exact.Count -gt 0) {
                 Add-Result 'ALREADY' $scope "already present with prefix /$prefixLength"
                 continue
             }
             if ($currentArray.Count -gt 0) {
-                # Present with a different prefix length - re-apply with
-                # the saved one (Remove-NetIPAddress takes the matched
-                # objects by pipeline).
+                # Present with a different prefix length, or a
+                # non-manual copy that must become the saved manual
+                # address - re-apply with the saved one
+                # (Remove-NetIPAddress takes the matched objects by
+                # pipeline).
                 $currentArray | Remove-NetIPAddress -Confirm:$false -ErrorAction Stop
             }
             New-NetIPAddress -InterfaceIndex $if -IPAddress $ip -PrefixLength $prefixLength -ErrorAction Stop | Out-Null
@@ -860,6 +939,44 @@ function Restore-DefaultGateways {
     }
 }
 
+function Test-CurrentDnsManual {
+    # Whether THIS interface's in-use DNS list for one family is
+    # manually configured right now - the same origin read the exporter
+    # performs: a non-empty NameServer value in the per-interface
+    # Tcpip (or Tcpip6) Parameters\Interfaces\<SettingID> key marks a
+    # manually configured list (written by the GUI, netsh or
+    # Set-DnsClientServerAddress); an absent key or an empty value
+    # means the list in use is lease-provided and will change with the
+    # next lease.  Mac-matched exactly like the exporter.  Throws on
+    # unreadable state (the caller reports the per-item FAIL): an
+    # unreadable origin must never read as 'manual'.
+    param([string]$MacAddress, [string]$AddressFamily)
+    $macColon = ("$MacAddress" -replace '-', ':')
+    $wmiConfig = Invoke-CimRead -Query {
+        Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter "MACAddress='$macColon'" -ErrorAction Stop
+    }
+    if ($null -eq $wmiConfig) {
+        throw "no WMI adapter configuration was found for MAC $macColon"
+    }
+    $wmiArray = ConvertTo-Array -Value $wmiConfig
+    if ($wmiArray.Count -ne 1) {
+        throw "expected one WMI adapter configuration for MAC $macColon, got $($wmiArray.Count)"
+    }
+    $serviceKey = 'Tcpip'
+    if ($AddressFamily -eq 'IPv6') { $serviceKey = 'Tcpip6' }
+    $dnsKeyPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceKey\Parameters\Interfaces\$($wmiArray[0].SettingID)"
+    if (-not (Test-Path -LiteralPath $dnsKeyPath)) {
+        return $false    # no interface key: no manual DNS exists for this family
+    }
+    try {
+        $dnsKey = Get-ItemProperty -LiteralPath $dnsKeyPath -ErrorAction Stop
+    } catch {
+        throw "the DNS origin key '$dnsKeyPath' could not be read: $($_.Exception.Message)"
+    }
+    $nameServerValue = $dnsKey.PSObject.Properties['NameServer']
+    return ($null -ne $nameServerValue -and -not [string]::IsNullOrWhiteSpace("$($nameServerValue.Value)"))
+}
+
 function Restore-DnsServers {
     param($Saved, $Current)
     $if = [int]$Current.ifIndex
@@ -900,11 +1017,33 @@ function Restore-DnsServers {
                     if ($currentServers[$i] -ne $savedServers[$i]) { $same = $false; break }
                 }
             }
-            if ($same) {
+            if (-not $same) {
+                Set-DnsClientServerAddress -InterfaceIndex $if -ServerAddresses $savedServers -ErrorAction Stop
+                Add-Result 'OK' $scope ("set to {0}" -f ($savedServers -join ', '))
+                continue
+            }
+            # The ORDERED MATCH alone is not an ALREADY verdict: DHCP can
+            # supply exactly the servers the backup saved as MANUAL, and
+            # a lease-provided coincidence is not the saved item
+            # restored - the next lease can replace it.  ALREADY
+            # requires the ordered match AND a currently MANUAL origin;
+            # a list that matches but is lease-provided is PINNED via
+            # Set-DnsClientServerAddress (which writes the manual
+            # NameServer), so the run ends at the backed-up state -
+            # same servers, manual origin - instead of reporting a
+            # restoration that a lease renewal would wipe.
+            $originManual = $false
+            try {
+                $originManual = Test-CurrentDnsManual -MacAddress "$($Current.MacAddress)" -AddressFamily $family
+            } catch {
+                Add-Result 'FAIL' $scope "reading the current DNS origin failed: $($_.Exception.Message)"
+                continue
+            }
+            if ($originManual) {
                 Add-Result 'ALREADY' $scope ("already {0}" -f ($savedServers -join ', '))
             } else {
                 Set-DnsClientServerAddress -InterfaceIndex $if -ServerAddresses $savedServers -ErrorAction Stop
-                Add-Result 'OK' $scope ("set to {0}" -f ($savedServers -join ', '))
+                Add-Result 'OK' $scope ("set to {0} (the list matched, but was lease-provided - pinned as the manual list the backup saved)" -f ($savedServers -join ', '))
             }
         } catch {
             Add-Result 'FAIL' $scope "reading or applying the DNS servers failed: $($_.Exception.Message)"
@@ -1015,11 +1154,26 @@ function Restore-StaticRoutes {
                 Get-NetRoute -InterfaceIndex $if -DestinationPrefix $prefix -ErrorAction Stop
             })
             # The exact match: same prefix, same (normalized) next hop,
-            # same metric.  Variants of the same route with a different
-            # metric are replaced; routes with a different next hop are
-            # a different route and are left alone.
+            # same metric - AND a manual origin (protocol NetMgmt).  A
+            # stack-learned route (Dhcp, RA, NetManager) that merely
+            # COINCIDES with the saved one is not the saved item
+            # restored: it tracks its lease or advertisement, can
+            # retract at any renewal, and must never earn the ALREADY
+            # verdict - the same origin rule the gateway step and the
+            # address/DNS steps enforce.  Any-origin copies at the
+            # saved metric ($sames) join the removal set of the
+            # recreate path, so a coinciding learned copy is removed
+            # and the manual route is (re)created in its place.
+            # Variants of the same route with a different metric are
+            # replaced; routes with a different next hop are a
+            # different route and are left alone.
             $plainKey = ConvertTo-RouteKey -Prefix $prefix -NextHop $nextHop
             $exact = @($currentRoutes | Where-Object {
+                ((ConvertTo-RouteKey -Prefix "$($_.DestinationPrefix)" -NextHop "$($_.NextHop)") -eq $plainKey) -and
+                ([int]$_.RouteMetric -eq $metric) -and
+                ("$($_.Protocol)" -eq 'NetMgmt')
+            })
+            $sames = @($currentRoutes | Where-Object {
                 ((ConvertTo-RouteKey -Prefix "$($_.DestinationPrefix)" -NextHop "$($_.NextHop)") -eq $plainKey) -and
                 ([int]$_.RouteMetric -eq $metric)
             })
@@ -1033,7 +1187,9 @@ function Restore-StaticRoutes {
             # persistent target could take the ALREADY branch against
             # its own active-only copy and silently lose the route at
             # the next reboot.  Only a persistent entry of THIS
-            # interface counts.
+            # interface counts.  (A learned coincidence never sits in
+            # the persistent store, so it also cannot satisfy this
+            # half of the ALREADY conjunction.)
             $inPersistent = $PersistentKeys.ContainsKey($key)
 
             if ($savedStore -eq 'Persistent') {
@@ -1047,10 +1203,12 @@ function Restore-StaticRoutes {
                     continue
                 }
                 # Either absent, or present in the active view without
-                # its persistent-store membership - recreate so it lands
-                # in both stores (the no-PolicyStore default).
-                if ($exact.Count -gt 0 -or $variants.Count -gt 0) {
-                    @($exact + $variants) | Remove-NetRoute -Confirm:$false -ErrorAction Stop
+                # its persistent-store membership (a coinciding learned
+                # copy counts as present-without-membership) - recreate
+                # so it lands in both stores (the no-PolicyStore
+                # default).
+                if ($sames.Count -gt 0 -or $variants.Count -gt 0) {
+                    @($sames + $variants) | Remove-NetRoute -Confirm:$false -ErrorAction Stop
                 }
                 New-NetRoute -InterfaceIndex $if -DestinationPrefix $prefix -NextHop $createNextHop -RouteMetric $metric -ErrorAction Stop | Out-Null
                 Add-Result 'OK' $scope "restored with metric $metric (persistent)"
@@ -1065,8 +1223,8 @@ function Restore-StaticRoutes {
                     }
                     continue
                 }
-                if ($exact.Count -gt 0 -or $variants.Count -gt 0) {
-                    @($exact + $variants) | Remove-NetRoute -Confirm:$false -ErrorAction Stop
+                if ($sames.Count -gt 0 -or $variants.Count -gt 0) {
+                    @($sames + $variants) | Remove-NetRoute -Confirm:$false -ErrorAction Stop
                 }
                 New-NetRoute -InterfaceIndex $if -DestinationPrefix $prefix -NextHop $createNextHop -RouteMetric $metric -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
                 Add-Result 'OK' $scope "restored with metric $metric (active store only)"
@@ -1143,7 +1301,26 @@ if ([string]::IsNullOrWhiteSpace($Path)) {
     Fail-Restore '-Path is empty.'
 }
 try {
-    $Path = [System.IO.Path]::GetFullPath($Path)
+    # PowerShell's own filesystem location decides where a RELATIVE
+    # -Path resolves: [System.IO.Path]::GetFullPath resolves against
+    # the .NET process's working directory, which does not follow
+    # Set-Location - an operator starting in C:\A, switching to C:\B
+    # and passing '-Path .\netconfig-backup.json' must read B's file,
+    # not A's (which could hold a valid backup for the same MAC).  The
+    # engine's own resolver is used BEFORE the leaf check below, so an
+    # existing-file verdict is always about the file the operator
+    # named.  Absolute paths - the installer's form - are unchanged.
+    # The resolver also accepts OTHER providers' paths (a registry
+    # PSDrive path resolves to its provider-internal form instead of
+    # failing), so the provider is explicitly required to be the
+    # FileSystem here - a non-filesystem path fails loudly, it can
+    # never reach the state-application machinery.
+    $pathProvider = $null
+    $pathDrive = $null
+    $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$pathProvider, [ref]$pathDrive)
+    if ("$($pathProvider.Name)" -ne 'FileSystem') {
+        Fail-Restore "-Path '$Path' does not name a filesystem location - its provider is '$($pathProvider.Name)'."
+    }
 } catch {
     Fail-Restore "-Path '$Path' is not a valid file path: $($_.Exception.Message)"
 }
