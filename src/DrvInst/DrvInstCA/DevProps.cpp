@@ -631,6 +631,53 @@ bool DevProps::FindOemFile()
     return bfound;
 }
 
+// One existing registry value, read back byte-for-byte so a replacement
+// that fails can restore the previous record verbatim. Returns
+// ERROR_SUCCESS (present - data and type carried out), ERROR_FILE_NOT_FOUND
+// (no such value), or the failing RegQueryValueEx code (the value exists
+// but cannot be read; neither present nor absent can be claimed).
+static LONG ReadRegValueForRestore(
+    HKEY hRootKey,
+    const wchar_t* valueName,
+    std::vector<BYTE>& data,
+    DWORD& valueType)
+{
+    data.clear();
+    valueType = REG_SZ;
+    DWORD size = 0;
+    LONG nError = RegQueryValueExW(hRootKey, valueName, NULL, &valueType, NULL, &size);
+    if (nError == ERROR_FILE_NOT_FOUND)
+    {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    if (nError != ERROR_SUCCESS)
+    {
+        return nError;
+    }
+    // A value may grow between the size probe and the data read; the
+    // ERROR_MORE_DATA retry is bounded like every wait in this codebase.
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        data.resize(size == 0 ? 1 : size);
+        DWORD localType = valueType;
+        nError = RegQueryValueExW(hRootKey, valueName, NULL, &localType, data.data(), &size);
+        valueType = localType;
+        if (nError == ERROR_MORE_DATA)
+        {
+            continue;
+        }
+        if (nError != ERROR_SUCCESS)
+        {
+            data.clear();
+            return nError;
+        }
+        data.resize(size);
+        return ERROR_SUCCESS;
+    }
+    data.clear();
+    return ERROR_MORE_DATA;
+}
+
 ComponentRecordStatus DevProps::SetComponentRegKey()
 {
     HKEY hRootKey;
@@ -638,15 +685,6 @@ ComponentRecordStatus DevProps::SetComponentRegKey()
     std::wstring dirkey = GetComponentName();
     rootkey += dirkey;
     LONG nError = ERROR_SUCCESS;
-    // Every value write below must succeed for the record to be what it
-    // claims: a key that was created while a value write failed is a
-    // record that locates nothing - at best. The outcome names the step
-    // that decided it, so the caller's consequence line can tell a
-    // nothing-written record (the package is stranded for later
-    // uninstallers without the source INF) from a partial one (it may
-    // be) from a close-only failure (the values are all on the registry
-    // and the record stands).
-    ComponentRecordStatus status = ComponentRecordWritten;
 
     nError = RegOpenKeyEx(HKEY_LOCAL_MACHINE, rootkey.c_str(), 0, KEY_ALL_ACCESS, &hRootKey);
 
@@ -661,18 +699,92 @@ ComponentRecordStatus DevProps::SetComponentRegKey()
         return ComponentRecordOpenFailed;
     }
 
-    std::wstring oem_name = GetOemName();
-    if (!oem_name.empty())
+    // THE REPLACEMENT-SAFETY CONTRACT. This key may already hold the
+    // PREVIOUS package's record (a keep hop retained it, or an earlier
+    // product installed from this same component name): the two values
+    // below are consumed as a PAIR (DevProps::Init(false) -> GetComponent-
+    // RegKey seeds m_InfName from 'strongname' and the removal path from
+    // 'oem'), so a replacement that fails halfway through must never
+    // settle as a chimera - the new 'oem' naming this pass's package on
+    // top of the previous package's 'strongname' would send a later
+    // uninstall looking for one package with the other's handles.
+    // The registry has no cross-value atomic write, so the replacement
+    // is staged for restore instead:
+    //   1. capture both previous values byte-for-byte before touching
+    //      anything - a state that cannot be captured cannot be
+    //      promised intact, so a failed capture aborts the write with
+    //      the key untouched (CaptureFailed);
+    //   2. write the new pair, 'strongname' FIRST and 'oem' second -
+    //      with this order no write path can produce the one chimera
+    //      the contract forbids: an 'oem' from the new package is only
+    //      ever written after 'strongname' already carries the new
+    //      package's location, so a failed write aborts before 'oem'
+    //      is touched (the previous 'oem' + a failed 'strongname'
+    //      overwrite keeps the previous pair readable); a power cut
+    //      between the two writes can at worst settle the pair
+    //      { strongname: new, oem: previous } - a narrower transient
+    //      than the pre-fix code, which could settle any mix;
+    //   3. if any new-value write fails, restore the captured previous
+    //      values verbatim (rewriting the ones that existed, deleting
+    //      the ones this attempt had just created) - a restore that
+    //      fails loudly returns WriteIndeterminate, never a claim that
+    //      the record is anything in particular.
+    // A note on what is NOT promised: the capture-and-restore grain is
+    // the value pair, because the write that must survive an MSI
+    // rollback is the CA's own error path, not a process kill mid-
+    // RegSetValueEx - a single registry value is atomic on its own,
+    // and the pairing guarantee above is what the step that cannot be
+    // done atomically gets instead: ordered writes plus fail-to-
+    // previous. Foreign third values under this key ride along
+    // untouched exactly as before (the consumer enumerates but only
+    // ever reacts to the two names).
+    struct PreviousValue
     {
-        std::wstring  value = TEXT("oem\0");
-        nError = RegSetValueEx(hRootKey, value.c_str(), 0, REG_SZ, (LPBYTE)oem_name.c_str(), (DWORD)((oem_name.length() + 1) * sizeof(wchar_t)));
-
+        std::vector<BYTE> data;
+        DWORD type;
+        bool present;
+    };
+    PreviousValue prevOem, prevStrong;
+    nError = ReadRegValueForRestore(hRootKey, L"oem", prevOem.data, prevOem.type);
+    if (nError == ERROR_FILE_NOT_FOUND)
+    {
+        prevOem.present = false;
+    }
+    else if (nError == ERROR_SUCCESS)
+    {
+        prevOem.present = true;
+    }
+    else
+    {
+        LogReport(HRESULT_FROM_WIN32(nError), L"RegQueryValueEx for the previous oem value failed err = 0x%x: %ws - the previous record cannot be captured, so it cannot be safely replaced and is left exactly as it was", nError, GetErrorString(nError));
+        nError = RegCloseKey(hRootKey);
         if (nError != ERROR_SUCCESS)
         {
-            LogReport(HRESULT_FROM_WIN32(nError), L"RegSetValueEx for oem value failed err = 0x%x: %ws", nError, GetErrorString(nError));
-            status = ComponentRecordIncomplete;
+            LogReport(HRESULT_FROM_WIN32(nError), L"RegCloseKey failed err = 0x%x: %ws", nError, GetErrorString(nError));
         }
+        return ComponentRecordCaptureFailed;
     }
+    nError = ReadRegValueForRestore(hRootKey, L"strongname", prevStrong.data, prevStrong.type);
+    if (nError == ERROR_FILE_NOT_FOUND)
+    {
+        prevStrong.present = false;
+    }
+    else if (nError == ERROR_SUCCESS)
+    {
+        prevStrong.present = true;
+    }
+    else
+    {
+        LogReport(HRESULT_FROM_WIN32(nError), L"RegQueryValueEx for the previous strongname value failed err = 0x%x: %ws - the previous record cannot be captured, so it cannot be safely replaced and is left exactly as it was", nError, GetErrorString(nError));
+        nError = RegCloseKey(hRootKey);
+        if (nError != ERROR_SUCCESS)
+        {
+            LogReport(HRESULT_FROM_WIN32(nError), L"RegCloseKey failed err = 0x%x: %ws", nError, GetErrorString(nError));
+        }
+        return ComponentRecordCaptureFailed;
+    }
+
+    bool bWriteFailed = false;
 
     std::wstring strong_name = GetStrongName();
     if (!strong_name.empty())
@@ -683,8 +795,88 @@ ComponentRecordStatus DevProps::SetComponentRegKey()
         if (nError != ERROR_SUCCESS)
         {
             LogReport(HRESULT_FROM_WIN32(nError), L"RegSetValueEx for strongname value failed err = 0x%x: %ws", nError, GetErrorString(nError));
-            status = ComponentRecordIncomplete;
+            bWriteFailed = true;
         }
+    }
+
+    if (!bWriteFailed)
+    {
+        std::wstring oem_name = GetOemName();
+        if (!oem_name.empty())
+        {
+            std::wstring  value = TEXT("oem\0");
+            nError = RegSetValueEx(hRootKey, value.c_str(), 0, REG_SZ, (LPBYTE)oem_name.c_str(), (DWORD)((oem_name.length() + 1) * sizeof(wchar_t)));
+
+            if (nError != ERROR_SUCCESS)
+            {
+                LogReport(HRESULT_FROM_WIN32(nError), L"RegSetValueEx for oem value failed err = 0x%x: %ws", nError, GetErrorString(nError));
+                bWriteFailed = true;
+            }
+        }
+    }
+
+    if (bWriteFailed)
+    {
+        // Restore the captured previous pair verbatim: rewrite the
+        // values that existed (even the one this attempt never touched,
+        // repairing any pathological half-written state), and delete
+        // the ones this attempt had created where nothing existed
+        // before. The restore's own outcome names itself: all-well is
+        // the previous record intact (WriteRestored); any failure is
+        // an indeterminate key state (WriteIndeterminate), never
+        // partially claimed.
+        bool bRestoreFailed = false;
+        nError = ERROR_SUCCESS;
+        if (prevStrong.present)
+        {
+            nError = RegSetValueEx(hRootKey, L"strongname", 0, prevStrong.type,
+                prevStrong.data.data(), (DWORD)prevStrong.data.size());
+            if (nError != ERROR_SUCCESS)
+            {
+                LogReport(HRESULT_FROM_WIN32(nError), L"restoring the previous strongname value failed err = 0x%x: %ws", nError, GetErrorString(nError));
+                bRestoreFailed = true;
+            }
+        }
+        else
+        {
+            nError = RegDeleteValueW(hRootKey, L"strongname");
+            if (nError != ERROR_SUCCESS && nError != ERROR_FILE_NOT_FOUND)
+            {
+                LogReport(HRESULT_FROM_WIN32(nError), L"deleting the strongname value this attempt created failed err = 0x%x: %ws", nError, GetErrorString(nError));
+                bRestoreFailed = true;
+            }
+        }
+        if (prevOem.present)
+        {
+            nError = RegSetValueEx(hRootKey, L"oem", 0, prevOem.type,
+                prevOem.data.data(), (DWORD)prevOem.data.size());
+            if (nError != ERROR_SUCCESS)
+            {
+                LogReport(HRESULT_FROM_WIN32(nError), L"restoring the previous oem value failed err = 0x%x: %ws", nError, GetErrorString(nError));
+                bRestoreFailed = true;
+            }
+        }
+        else
+        {
+            nError = RegDeleteValueW(hRootKey, L"oem");
+            if (nError != ERROR_SUCCESS && nError != ERROR_FILE_NOT_FOUND)
+            {
+                LogReport(HRESULT_FROM_WIN32(nError), L"deleting the oem value this attempt created failed err = 0x%x: %ws", nError, GetErrorString(nError));
+                bRestoreFailed = true;
+            }
+        }
+
+        nError = RegCloseKey(hRootKey);
+
+        if (nError != ERROR_SUCCESS)
+        {
+            LogReport(HRESULT_FROM_WIN32(nError), L"RegCloseKey failed err = 0x%x: %ws", nError, GetErrorString(nError));
+        }
+        if (bRestoreFailed)
+        {
+            return ComponentRecordWriteIndeterminate;
+        }
+        return ComponentRecordWriteRestored;
     }
 
     nError = RegCloseKey(hRootKey);
@@ -692,11 +884,9 @@ ComponentRecordStatus DevProps::SetComponentRegKey()
     if (nError != ERROR_SUCCESS)
     {
         LogReport(HRESULT_FROM_WIN32(nError), L"RegCloseKey failed err = 0x%x: %ws", nError, GetErrorString(nError));
-        // A value write that already failed stays the deciding step: the
-        // close error never downgrades an incomplete record to written.
-        return ComponentRecordIncomplete == status ? ComponentRecordIncomplete : ComponentRecordCloseFailed;
+        return ComponentRecordCloseFailed;
     }
-    return status;
+    return ComponentRecordWritten;
 }
 
 bool DevProps::RecordComponentRegKey(const PCWSTR because)
@@ -710,12 +900,16 @@ bool DevProps::RecordComponentRegKey(const PCWSTR because)
     // failure, so the consequence is logged HERE, at the point of
     // loss, with the verdict context that led to the attempt - and
     // NAMED BY THE STEP THAT FAILED, because the step decides the
-    // consequence: nothing written strands the package, a partial
-    // record may strand it (its load-bearing value may or may not be
-    // among the survivors), and a close-only failure strands nothing
-    // (the record stands and the line must not claim otherwise). The
-    // pass verdicts that reached this point are unchanged either way:
-    // the driver update and the package staging report what they
+    // consequence: nothing written strands THIS pass's package; a
+    // failed replacement restores the previous record leaves the
+    // previous package locatable while this pass's package strands;
+    // an indeterminate key strands BOTH until it is inspected; and a
+    // close-only failure strands nothing (the record stands and the
+    // line must not claim otherwise). Every "not written" line
+    // carries the staged package's own names (oem file, store
+    // location) so cleanup can still discover it from the log alone.
+    // The pass verdicts that reached this point are unchanged either
+    // way: the driver update and the package staging report what they
     // achieved, the record reports itself.
     if (!FindStrongName())
     {
@@ -730,11 +924,17 @@ bool DevProps::RecordComponentRegKey(const PCWSTR because)
         LogReport(S_OK, L"%ws: the component record for %ws was written, but closing its key failed (%s; see the error line above) - the record stands", WFUNCTION, GetComponentName().c_str(), because);
         return true;
     case ComponentRecordOpenFailed:
-        LogReport(S_OK, L"%ws: the component record for %ws was NOT written (%s): no component key could be opened or created - a later uninstall that runs without the source INF will not find the package", WFUNCTION, GetComponentName().c_str(), because);
+        LogReport(S_OK, L"%ws: the component record for %ws was NOT written (%s): no component key could be opened or created - a later uninstall that runs without the source INF will not find the package (oem '%ws', store '%ws')", WFUNCTION, GetComponentName().c_str(), because, GetOemName(), GetStrongName());
         return false;
-    case ComponentRecordIncomplete:
+    case ComponentRecordCaptureFailed:
+        LogReport(S_OK, L"%ws: the component record for %ws was NOT replaced (%s): the previous record could not be read back to make the replacement safe, so nothing was written and the key was left exactly as it was - it still names whichever package it named before; the package staged by this pass (oem '%ws', store '%ws') is not recorded and is reachable only through the source INF", WFUNCTION, GetComponentName().c_str(), because, GetOemName(), GetStrongName());
+        return false;
+    case ComponentRecordWriteRestored:
+        LogReport(S_OK, L"%ws: the component record for %ws was NOT replaced (%s): a registry value write failed and the PREVIOUS record was restored verbatim - it still names the package it named before this pass; the package staged by this pass (oem '%ws', store '%ws') is not recorded and is reachable only through the source INF", WFUNCTION, GetComponentName().c_str(), because, GetOemName(), GetStrongName());
+        return false;
+    case ComponentRecordWriteIndeterminate:
     default:
-        LogReport(S_OK, L"%ws: the component record for %ws is INCOMPLETE (%s): a registry value write failed - a later uninstall that runs without the source INF may not find the package", WFUNCTION, GetComponentName().c_str(), because);
+        LogReport(S_OK, L"%ws: the component record for %ws is INDETERMINATE (%s): a registry value write failed AND the previous record could not be restored - the key's contents must be inspected before any uninstall relies on them; neither the previous package nor the package staged by this pass (oem '%ws', store '%ws') can be trusted as locatable from it", WFUNCTION, GetComponentName().c_str(), because, GetOemName(), GetStrongName());
         return false;
     }
 }
@@ -891,10 +1091,19 @@ bool DevDriver::Install()
 {
     bool bAnyUpdatedInPlace = false;
     DWORD Err = UpdateDriver(bAnyUpdatedInPlace);
+    // True exactly when a SetupCopyOEMInf staging SUCCEEDED during this
+    // pass: the package is then in the driver store for devices that
+    // appear later, and the reinstall marking below belongs with that
+    // fact - not with the update verdict, which keeps recording the
+    // update pass alone. A staging that failed - like a pass that never
+    // staged - leaves it false, and nothing is marked for a package
+    // that did not land.
+    bool bStagedForLater = false;
 
     if (Err == ERROR_NO_SUCH_DEVINST)
     {
         Err = InstallOEMInf();
+        bStagedForLater = (Err == NO_ERROR);
     }
     else if ((Err != NO_ERROR) && !bAnyUpdatedInPlace)
     {
@@ -915,6 +1124,7 @@ bool DevDriver::Install()
         // the retained-failure path below owns the record there.
         if (InstallOEMInf() == NO_ERROR)
         {
+            bStagedForLater = true;
             RecordComponentRegKey(L"the pass retained a failure and staged the package for devices that appear later");
         }
         else
@@ -925,15 +1135,31 @@ bool DevDriver::Install()
 
     if ((Err == NO_ERROR) || (Err == ERROR_NO_SUCH_DEVINST))
     {
-        HDEVINFO NonPresentDevs = INVALID_HANDLE_VALUE;
-        NonPresentDevs = FindNonPresentDevices();
-        if (NonPresentDevs != INVALID_HANDLE_VALUE)
-        {
-            MarkDevicesAsNeedReinstall(NonPresentDevs);
-            SetupDiDestroyDeviceInfoList(NonPresentDevs);
-        }
+        // The success verdict: the package landed (a full update pass
+        // or a staging whose result became the verdict), so the
+        // non-present devices of this class are marked for reinstall
+        // against it.
+        MarkNonPresentDevicesForReinstall();
         RecordComponentRegKey(L"the install pass succeeded");
         return true;
+    }
+
+    // A retained-failure verdict with a SUCCESSFUL staging: the package
+    // is in the driver store for devices that appear later, exactly as
+    // in the soft fallthrough above, so those devices get the same
+    // reinstall marking the success verdict gives them - INDEPENDENT
+    // of the update verdict, which stays a failure and keeps reporting
+    // itself as one below. Staging outlives the pass that produced it;
+    // the marking exists to make the staged package meet the devices
+    // that return, and withholding it here would leave exactly the
+    // staged-for-later devices unmarked. The inverse is equally
+    // binding: a staging that failed marks nothing (bStagedForLater
+    // false - there is no package to mark against), and a pass that
+    // never staged (bAnyUpdatedInPlace carried the package in through
+    // the update call instead) marks nothing either.
+    if (bStagedForLater)
+    {
+        MarkNonPresentDevicesForReinstall();
     }
 
     if (bAnyUpdatedInPlace)
@@ -942,14 +1168,17 @@ bool DevDriver::Install()
         // re-bound to this INF, so the driver store holds the package
         // and the updated model's devices are running it. Record the
         // package names through the same bookkeeping the success path
-        // uses (minus the reinstall marking of non-present devices,
-        // which stays tied to the success verdict): the component key
-        // is the only record tying the store package to this
-        // component, and a package-locating consumer that runs without
-        // the INF file on disk (DevProps::Init(false) falls back to
-        // GetComponentRegKey exactly then - a relocated or removed
-        // INSTALLERDIR, or a later pass after the files are gone)
-        // would find no entry and leave the partially installed
+        // uses (minus the reinstall marking of non-present devices: no
+        // staging ran in this shape - the update call itself imported
+        // the package - so there is no staging-success event to mark
+        // on, and the marking stays tied to a package that landed FOR
+        // LATER DEVICES, not to the update verdict alone): the
+        // component key is the only record tying the store package to
+        // this component, and a package-locating consumer that runs
+        // without the INF file on disk (DevProps::Init(false) falls
+        // back to GetComponentRegKey exactly then - a relocated or
+        // removed INSTALLERDIR, or a later pass after the files are
+        // gone) would find no entry and leave the partially installed
         // package unreachable in the driver store. No staging here:
         // the successful update call already imported the package, and
         // SetupCopyOEMInf would only re-find the same store copy.
@@ -1310,6 +1539,17 @@ VOID DevDriver::MarkDevicesAsNeedReinstall(
                 sizeof(ConfigFlags)
             );
         }
+    }
+}
+
+void DevDriver::MarkNonPresentDevicesForReinstall()
+{
+    HDEVINFO NonPresentDevs = INVALID_HANDLE_VALUE;
+    NonPresentDevs = FindNonPresentDevices();
+    if (NonPresentDevs != INVALID_HANDLE_VALUE)
+    {
+        MarkDevicesAsNeedReinstall(NonPresentDevs);
+        SetupDiDestroyDeviceInfoList(NonPresentDevs);
     }
 }
 

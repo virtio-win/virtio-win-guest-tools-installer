@@ -56,16 +56,25 @@ typedef struct _DRV_VERSION
 // The outcome of a component-key write, naming the step that decided
 // it - the caller's consequence log is honest only if it knows WHICH
 // step failed. OpenFailed: no key could be opened or created, nothing
-// was written. Incomplete: at least one registry value write failed;
-// the key exists and may hold a partial record whose load-bearing
-// strongname value may or may not be among the survivors. CloseFailed:
-// every value write succeeded and only the final RegCloseKey failed -
-// the record IS on the registry and locates the package, so it counts
-// as written. Written: the record is complete. Declared BEFORE DevProps:
-// SetComponentRegKey returns it from its member declaration.
+// was written. CaptureFailed: the key opened but one of the previous
+// record's two load-bearing values could not be read back, so a
+// replacement could not be made safe - nothing was written and the key
+// is left exactly as it was. WriteRestored: at least one NEW value
+// write failed, and the previous record was restored verbatim - the
+// key again names the package it named before the attempt. Write-
+// Indeterminate: a new value write failed AND the previous record
+// could not be restored - the key is in an unknown state and must be
+// inspected; no consumer may trust either package's names from it.
+// CloseFailed: every value write succeeded and only the final
+// RegCloseKey failed - the record IS on the registry and locates the
+// package, so it counts as written. Written: the record is complete.
+// Declared BEFORE DevProps: SetComponentRegKey returns it from its
+// member declaration.
 enum ComponentRecordStatus {
     ComponentRecordOpenFailed,
-    ComponentRecordIncomplete,
+    ComponentRecordCaptureFailed,
+    ComponentRecordWriteRestored,
+    ComponentRecordWriteIndeterminate,
     ComponentRecordCloseFailed,
     ComponentRecordWritten,
 };
@@ -185,6 +194,16 @@ private:
     VOID MarkDevicesAsNeedReinstall(
         _In_ HDEVINFO DeviceInfoSet
     );
+    // The shared reinstall-marking pass: finds this class's non-present
+    // devices and sets CONFIGFLAG_REINSTALL on each, so they re-evaluate
+    // against the freshly landed package when they appear. One
+    // implementation, two policy call sites (Install): the success
+    // verdict's site and the successful-staging site - never a marking
+    // when staging itself failed or was never attempted, so a device
+    // is never flagged for a package that is not in the driver store.
+    // Non-fatal by design and silent on an empty find, exactly as the
+    // inline code it replaces was.
+    void MarkNonPresentDevicesForReinstall();
 
     bool RemoveDevices(void);
     void FindFunctions(void);
