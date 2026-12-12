@@ -110,10 +110,12 @@
         </Property>
         <!-- Set, during an upgrade, from the marker search above plus
              the related products' feature states: VIO_INPLACE_HOP is
-             the one property the rest of the package consumes (the
-             sequence conditions of the restore pair and
-             the rollback twin below, and the immediate ProcessPackages
-             keep-bit decision). It is SET - not merely defaulted - only
+             what the restore pair below keys on and what gates the
+             immediate ProcessPackages rollback-keep (the sequence
+             conditions of the restore pair and the rollback twin read
+             it directly; ProcessPackages reads it as the gate over the
+             per-component VIO_INPLACE_KEEP_FEATURES list it publishes
+             alongside). It is SET - not merely defaulted - only
              when ALL hold: the removed product left the marker
              (VIO_INPLACE_CAPABLE, AppSearch at sequence 50), a related
              product is being removed at all (WIX_UPGRADE_DETECTED, set
@@ -140,6 +142,26 @@
              properties survive the UI-sequence to execute-sequence
              handoff if a full-UI install evaluates them early. -->
         <Property Id="VIO_INPLACE_HOP" Secure="yes" />
+        <!-- Set by the same CA_DeriveInPlaceHop, BEFORE VIO_INPLACE_HOP
+             (a failed set of THIS property refuses the hop - a hop whose
+             rollback twin would find no keep data would suppress the
+             restore pair while arming nothing): the semicolon-delimited
+             list of this package's driver-feature names that
+             MsiQueryFeatureState PROVED at least one removed ProductCode
+             carried locally (LOCAL or SOURCE; any UNKNOWN/INVALIDARG on
+             a feature leaves it off the list - fail-closed per feature).
+             ProcessPackages maps each proven feature back onto its
+             DriverInstallTable components and sets the per-row
+             KEEP_DEVICES_ON_UPGRADE bit on install data only for rows
+             whose feature the old product verifiably owned - the
+             per-component refinement of the hop gate, so a rolled-back
+             upgrade keeps exactly what the old product's rollback
+             re-binds and strands nothing as un-owned leftovers. Secure
+             for the same UI-to-execute handoff reason as its sibling;
+             empty/unset on every non-hop session (fresh installs, field
+             hops, and the old product's own RemoveExistingProducts
+             session, where ProcessPackages has no install rows to gate). -->
+        <Property Id="VIO_INPLACE_KEEP_FEATURES" Secure="yes" />
         <!-- VIO_CONFIG_HOOK_EXPORT / VIO_CONFIG_HOOK_RESTORE: full path to
              a customer replacement for the built-in capture / restore
              script. Empty (the default) selects the script embedded in
