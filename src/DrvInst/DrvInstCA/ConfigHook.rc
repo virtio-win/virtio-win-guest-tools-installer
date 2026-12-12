@@ -1,0 +1,25 @@
+// ConfigHook.rc - embeds the built-in network-configuration capture and
+// restore scripts into DrvInstCA.dll as RCDATA resources.
+//
+// One build-time source feeds both shipped copies of the pair:
+//   * these RCDATA entries are the EXECUTED copy (extracted to a temp file
+//     at runtime by ConfigHook.cpp - a deferred, rollback or
+//     uninstall-context custom action cannot rely on files sitting in the
+//     (half-removed) product directory), and
+//   * the same files under src/Scripts are installed readable at
+//     [INSTALLERDIR]Scripts\ for administrators (netconfigScripts.wxs).
+// Editing a script here without the other copy is impossible by
+// construction - both reference THIS file.
+//
+// The resources are addressed by NUMERIC id (ConfigHookResourceIds.h,
+// shared with ConfigHook.cpp).  Do NOT spell the ids as quoted strings:
+// rc.exe's treatment of string resource names is not uniform across
+// toolset versions - the EWDK 26100 rc.exe was observed emitting a quoted
+// name WITH the quote characters inside the emitted name, which
+// FindResourceW misses with ERROR_RESOURCE_NAME_NOT_FOUND.  Ordinals are
+// unambiguous in every rc.exe.
+
+#include "ConfigHookResourceIds.h"
+
+CONFIG_HOOK_EXPORT_RESOURCE_ID RCDATA "../../Scripts/Export-NetConfig.ps1"
+CONFIG_HOOK_RESTORE_RESOURCE_ID RCDATA "../../Scripts/Restore-NetConfig.ps1"

@@ -97,6 +97,16 @@ You can get it by:
 
 6. The Bundle (.exe) requires additional MSI paths for Spice and QEMU Guest Agent. Edit the default paths in `virtio-win-installers-bundler\virtio-win-installers-bundler.wixproj` or pass them via command line using `msbuild /p:SpiceDriver64MsiPath=... /p:QemuGa64MsiPath=...` etc. The bundle project builds both x64 and x86 virtio-win driver MSIs automatically. To use prebuilt driver MSIs instead, set `VirtioWinGtX64MsiPath`, `VirtioWinGtX86MsiPath`, and `/p:BuildBundledDriverMsis=false`.
 
+#### The custom-action DLL (Libraries\{x64,x86}\DrvInstCA.dll):
+
+The `Libraries\x64\DrvInstCA.dll` and `Libraries\x86\DrvInstCA.dll` binaries that the MSI build embeds (both the `ConfManagementDll` and `DrvInstallDll` Binary elements bind to them) are BUILD PRODUCTS of the `src\DrvInst\DrvInstCA` project - they are not hand-maintained binaries, and a solution build that skips that project packages whatever bytes are checked in. Refresh them whenever the custom-action source or the embedded scripts change:
+
+1. Build the project for each architecture with the Windows EWDK (Enter the EWDK `SetEnv` environment, then) `msbuild src\DrvInst\DrvInstCA\DrvInstCA.vcxproj /p:Configuration=Release /p:Platform=x64` and likewise `/p:Platform=x86`. Visual Studio with the WiX v3.11 SDK installed works as well (the project imports `Wix.NativeCA.targets`).
+
+2. Copy the outputs over the checked-in binaries: `src\DrvInst\DrvInstCA\objfre_win10_amd64\amd64\DrvInstCA.dll` -> `Libraries\x64\DrvInstCA.dll` and `src\DrvInst\DrvInstCA\objfre_win10_x86\i386\DrvInstCA.dll` -> `Libraries\x86\DrvInstCA.dll` (the project's relative `OutDir` resolves under the project's own directory `src\DrvInst\DrvInstCA`, not the repository root, so the source paths of the copy commands are relative to the repository root).
+
+The project also embeds the network-configuration hook scripts: `src\Scripts\Export-NetConfig.ps1` and `src\Scripts\Restore-NetConfig.ps1` are compiled into the DLL as RCDATA resources through `ConfigHook.rc` (their executed copy), while the same source files are installed readable to `[INSTALLERDIR]Scripts\` by the MSI. The resource step declares both scripts as input dependencies, so a script-only change rebuilds the embedded copy - but the DLL must then be rebuilt and copied into `Libraries\` as above, or the shipped binary keeps the previous scripts.
+
 #### Build outputs:
 
 - MSI installers: `virtio-win-drivers-installer\bin\<platform>\<configuration>\virtio-win-gt-<platform>.msi`

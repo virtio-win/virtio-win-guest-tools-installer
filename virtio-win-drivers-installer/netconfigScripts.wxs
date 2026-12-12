@@ -1,0 +1,31 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <!-- The readable, human-facing copies of the configuration-hook
+         scripts, installed at [INSTALLERDIR]Scripts\ - the shipped
+         standalone tool (a proactive administrator can run the export
+         before ANY planned removal and the restore after it, without
+         touching the installer) and the support artifact.  These files
+         and the RCDATA copies embedded in the CA DLL are emitted from
+         the SAME build-time sources under src/Scripts (see
+         ConfigHook.rc): the executed copy and the installed copy cannot
+         diverge.  The installer never runs these installed files - a
+         deferred or rollback action cannot rely on product files being
+         present, so the hook always executes its embedded copy (or a
+         customer-provided override via VIO_CONFIG_HOOK_EXPORT /
+         VIO_CONFIG_HOOK_RESTORE). -->
+    <Fragment>
+        <Property Id="NetconfigScripts" Value="1" />
+        <ComponentGroup Id="CMPG_netconfig_scripts" Directory="SCRIPTS">
+            <Component Id="CMP_netconfig_export_script" Guid='*'>
+                <File Id='file_ExportNetConfig.ps1'
+                    Source='../src/Scripts/Export-NetConfig.ps1'
+                    KeyPath='yes'/>
+            </Component>
+            <Component Id="CMP_netconfig_restore_script" Guid='*'>
+                <File Id='file_RestoreNetConfig.ps1'
+                    Source='../src/Scripts/Restore-NetConfig.ps1'
+                    KeyPath='yes'/>
+            </Component>
+        </ComponentGroup>
+    </Fragment>
+</Wix>

@@ -68,47 +68,232 @@
             Id="CA_OldInstallerError"
             Error="An old version of WGT has been detected please uninstall it and try again"/>
     </Fragment>
-    <!-- This Properties are for back up and update static IP logic -->
+    <!-- The PS1 configuration-hook pair: the network configuration is
+         captured before an old, device-churning product is removed and
+         re-applied after the new drivers land, by the scripts embedded in
+         the CA DLL (ConfigHook.cpp embeds src/Scripts/*.ps1 via
+         ConfigHook.rc) or by customer-provided replacements. -->
     <Fragment>
 <?if $(sys.BUILDARCH) = "x64" ?>
         <Binary Id="ConfManagementDll" SourceFile="../Libraries/x64/DrvInstCA.dll" />
 <?else ?>
         <Binary Id="ConfManagementDll" SourceFile="../Libraries/x86/DrvInstCA.dll" />
 <?endif ?>
-        <Property Id="VIOCONFFILENAME" Value="viocfg.cfg" />
+        <!-- AppSearch resolves this from the in-place capability marker
+             the related product left under HKLM (written by the
+             CMP_inplace_capability component in the mandatory root
+             feature, features.wxs - a product-level declaration,
+             written by every install whatever features are selected):
+             the value exists exactly when a capable product was
+             installed, so its presence means the product being removed
+             knows how to keep the devices on an upgrade-driven removal.
+             It does NOT mean the removed product installed a network
+             stack - the derivation custom action below establishes
+             that half from the old product's feature states.
+             Type="raw" puts the registry
+             value into the property; only the VALUE'S EXISTENCE is
+             meaningful (the CA below keys on "not empty"), never its
+             content. No Bitness attribute: the marker is written and
+             read by builds of the same platform (an upgrade chain never
+             crosses x64/x86 - each arch is its own UpgradeCode family),
+             so both sides see the same registry view - native, the
+             package default. Unlike wgt_uninstall_path above, which
+             reads a key written by a foreign-arch-era product and must
+             force its view, pinning one here would break exactly the
+             same-arch write/read pairing the marker depends on. -->
+        <Property Id="VIO_INPLACE_CAPABLE" Secure="yes">
+            <RegistrySearch Id="InPlaceCapableSearch"
+                Root="HKLM"
+                Key="SOFTWARE\RedHat\Virtio-Win"
+                Name="InPlaceCapable"
+                Type="raw" />
+        </Property>
+        <!-- Set, during an upgrade, from the marker search above plus
+             the related products' feature states: VIO_INPLACE_HOP is
+             the one property the rest of the package consumes (the
+             sequence conditions of the restore pair and
+             the rollback twin below, and the immediate ProcessPackages
+             keep-bit decision). It is SET - not merely defaulted - only
+             when ALL hold: the removed product left the marker
+             (VIO_INPLACE_CAPABLE, AppSearch at sequence 50), a related
+             product is being removed at all (WIX_UPGRADE_DETECTED, set
+             by FindRelatedProducts from the MajorUpgrade row at
+             sequence 25, before AppSearch), and at least one ProductCode
+             in that list reports the network driver feature installed -
+             MsiQueryFeatureState must answer LOCAL or SOURCE - so the
+             product being removed actually managed the driver whose
+             devices it kept. The immediate custom action runs right
+             after AppSearch (installSequence.wxs) while the old product
+             - and with it both the marker and its feature states - is
+             still fully installed (RemoveExistingProducts removes it
+             much later, immediately after InstallInitialize), so
+             neither input races the removal.
+             A DLL-backed action rather than a type-51 row: the verdict
+             needs Win32 API access a property assignment cannot give. -->
         <CustomAction
-            Id="CA_RestoreVIOConfig"
+            Id="CA_DeriveInPlaceHop"
             BinaryRef="ConfManagementDll"
-            DllEntry="RestoreSettings"
-            Impersonate="no"
-            Execute="deferred">
+            DllEntry="DeriveInPlaceHop"
+            Execute="immediate" />
+        <!-- Read by the sequence conditions of the restore pair below
+             and by the immediate ProcessPackages. Secure: both marker
+             properties survive the UI-sequence to execute-sequence
+             handoff if a full-UI install evaluates them early. -->
+        <Property Id="VIO_INPLACE_HOP" Secure="yes" />
+        <!-- VIO_CONFIG_HOOK_EXPORT / VIO_CONFIG_HOOK_RESTORE: full path to
+             a customer replacement for the built-in capture / restore
+             script. Empty (the default) selects the script embedded in
+             the CA DLL. When set, the replacement must honor the same
+             contract as the built-in pair: the named -Path parameter
+             (the canonical backup file), exit code 0 on success, and a
+             .ps1 file name - it is launched with powershell.exe -File,
+             which refuses any other extension. Two warranty clauses the
+             launcher does not grant for free:
+             - An EXPORT replacement that exits 0 must have WRITTEN the
+               -Path backup file by the time it exits. The capture arms
+               this hop's restore only on evidence the file was produced
+               by THIS run (its write time must fall inside the
+               capture's execution window, ConfigHook.cpp): an override
+               that exits 0 without writing -Path leaves any
+               pre-existing backup un-armed and fails the capture, so
+               the check policy can stop the upgrade before removal
+               instead of restoring a stale configuration.
+             - A RESTORE replacement must be safe to RE-RUN: a rollback
+               that reaches both rollback rows invokes the same
+               replacement twice (the second pass runs late in the
+               rollback playback, after the intervening driver
+               rollbacks), and the deferred restore itself can have
+               applied once before a rollback twin replays it - the
+               script must tolerate a replay after partial success
+               against however the adapter landscape has changed in
+               between. The built-in pair is check-then-set idempotent
+               for exactly this reason.
+             Set either on the msiexec command line; Secure so the values
+             survive the UI-sequence to execute-sequence handoff (empty
+             properties stay empty, the built-in scripts run). -->
+        <Property Id="VIO_CONFIG_HOOK_EXPORT" Secure="yes" />
+        <Property Id="VIO_CONFIG_HOOK_RESTORE" Secure="yes" />
+        <!-- The runtime escape hatch: any non-empty value silences both
+             the capture and the restore (see installSequence.wxs and the
+             belt-and-braces check inside ConfigHookCapture). For
+             locked-down environments and operators who prefer the
+             pre-hook behavior; the standard spelling is
+             VIO_CONFIG_HOOK_DISABLE=1. -->
+        <Property Id="VIO_CONFIG_HOOK_DISABLE" Secure="yes" />
+        <!-- The explicit consumption opt-in: a backup file that already
+             exists is applied by the restore ONLY when the installing
+             operator asks for it with VIO_CONFIG_HOOK_CONSUME=1. The
+             default is silence: fresh installs never consume anything,
+             and upgrade sessions consume only what their own capture
+             armed (the ConfigHookCapture CA sets the internal armed
+             flag; a capture that failed under the ignore policy arms
+             nothing and the leftover file is left alone). Any non-empty
+             value counts as the request. On the consume path the arming
+             verdict is deliberately bypassed - explicit intent beats the
+             leftover-guard - a missing backup is the benign miss, and
+             the backup directory must still satisfy the security policy
+             (ConfigHook.cpp). Composable with VIO_CONFIG_HOOK_RESTORE to
+             a fully customer-controlled import hook:
+             VIO_CONFIG_HOOK_CONSUME=1 with
+             VIO_CONFIG_HOOK_RESTORE=C:\path\tool.ps1 runs the named
+             script with -Path <canonical json> and applies whatever the
+             operator's own tooling wants from that file. -->
+        <Property Id="VIO_CONFIG_HOOK_CONSUME" Secure="yes" />
+        <!-- The immediate, pre-RemoveExistingProducts capture. Return is
+             the build-time failure policy (the wixproj ConfigHookPolicy
+             knob): "check" (the default) aborts the upgrade BEFORE any
+             damage when the capture fails - the machine stays intact on
+             the old product; "ignore" continues without a backup - the
+             churn-then-manually-restore behavior. -->
+        <CustomAction
+            Id="CA_ConfigHookCapture"
+            BinaryRef="ConfManagementDll"
+            DllEntry="ConfigHookCapture"
+            Execute="immediate"
+            Return="$(var.ConfigHookPolicy)">
         </CustomAction>
-	<CustomAction
-            Id="CA_RestoreVIOConfigProperty"
-            Property = "CA_RestoreVIOConfig"
-            Value = "[INSTALLERDIR][VIOCONFFILENAME]" />
+        <!-- The deferred, SYSTEM-elevated restore (after the new driver
+             install and device re-enumeration). Best effort by design:
+             the churn is sunk cost, aborting could not undo it, so a
+             script failure is logged loudly and ignored; the backup file
+             is kept and the idempotent script is the re-runnable
+             recovery. Scheduled on upgrade sessions and on explicit
+             VIO_CONFIG_HOOK_CONSUME requests only (installSequence.wxs):
+             it applies the backup this session's capture armed, or the
+             one the consume request names, never a silently-inherited
+             leftover. The missing-backup case never reaches the script
+             (a benign no-op inside the CA). -->
         <CustomAction
-            Id="CA_SaveVIOConfig"
+            Id="CA_ConfigHookRestore"
             BinaryRef="ConfManagementDll"
-            DllEntry="SaveSettings"
+            DllEntry="ConfigHookRestore"
             Impersonate="no"
-            Execute="deferred">
+            Execute="deferred"
+            Return="ignore">
         </CustomAction>
+        <!-- The rollback twin of the restore: re-applies the captured
+         configuration when a field-hop install rolls back and the
+         devices were already re-created. Same scheduling and
+         consumed-data policy as the restore (armed-by-this-hop or an
+         explicit consume request). -->
         <CustomAction
-            Id="CA_SaveVIOConfigProperty"
-            Property = "CA_SaveVIOConfig"
-            Value = "[INSTALLERDIR][VIOCONFFILENAME]" />
-        <CustomAction
-            Id="CA_RollbackRestoreVIOConfig"
+            Id="CA_ConfigHookRollbackRestore"
             BinaryRef="ConfManagementDll"
-            DllEntry="RestoreSettings"
+            DllEntry="ConfigHookRollbackRestore"
             Impersonate="no"
             Execute="rollback">
         </CustomAction>
-	<CustomAction
-            Id="CA_RollbackRestoreVIOConfigProperty"
-            Property = "CA_RollbackRestoreVIOConfig"
-            Value = "[INSTALLERDIR][VIOCONFFILENAME]" />
+        <!-- The LATE rollback twin: the same entry point re-applied as
+         the second, deeper playback pass - an in-script action slated
+         immediately AFTER RemoveExistingProducts runs late in the
+         rollback playback, after everything this package scripted ABOVE
+         that point has unwound (the driver rollbacks, the file
+         rollbacks, the first twin's own earlier pass).  Ordering against
+         work scripted below RemoveExistingProducts (the old product's
+         rollback-era actions) cannot be promised by authoring - the
+         pre-REP window is closed by MSI error 2613 - and is decided by
+         the interrupted-install validation's log readout instead.  The
+         script pair is check-then-set MAC-keyed idempotent - a double
+         pass is harmless by construction, and this one buys the
+         settling time the first twin never had. -->
+        <CustomAction
+            Id="CA_ConfigHookRollbackRestoreLate"
+            BinaryRef="ConfManagementDll"
+            DllEntry="ConfigHookRollbackRestore"
+            Impersonate="no"
+            Execute="rollback">
+        </CustomAction>
+        <!-- The Type-51 "arm" rows compose the deferred CustomActionData
+             at generation time:
+             "<backupPath>|<overrideScriptOrEmpty>|<armedFlagOrEmpty>|<consumeFlagOrEmpty>".
+             The '|' separator is this installer's established
+             deferred-data convention (Windows paths never contain it and
+             neither flag is documented to carry free text); the backup
+             path MUST match the one ConfigHookCapture composes from
+             CommonAppDataFolder (ConfigHook.cpp,
+             CONFIG_HOOK_BACKUP_RELPATH) - one resolver, two spellings
+             forced by the deferred-CustomActionData design. An unset
+             property expands to the empty string: an empty override
+             selects the built-in script, an empty armed flag means "the
+             capture did not arm this hop" (the restore then consumes
+             nothing unless CONSUME is set), an empty consume flag means
+             "no explicit request". The armed flag is set at RUNTIME by
+             the capture CA into the VIO_CONFIG_HOOK_ARMED session
+             property; the arm rows below run after the capture
+             (installSequence.wxs), so the composed data carries the
+             capture's verdict. -->
+        <CustomAction
+            Id="CA_SetVioConfigHookArms"
+            Property="CA_ConfigHookRestore"
+            Value="[CommonAppDataFolder]Virtio-Win\netconfig-backup.json|[VIO_CONFIG_HOOK_RESTORE]|[VIO_CONFIG_HOOK_ARMED]|[VIO_CONFIG_HOOK_CONSUME]" />
+        <CustomAction
+            Id="CA_SetVioConfigHookRollbackArms"
+            Property="CA_ConfigHookRollbackRestore"
+            Value="[CommonAppDataFolder]Virtio-Win\netconfig-backup.json|[VIO_CONFIG_HOOK_RESTORE]|[VIO_CONFIG_HOOK_ARMED]|[VIO_CONFIG_HOOK_CONSUME]" />
+        <CustomAction
+            Id="CA_SetVioConfigHookRollbackArmsLate"
+            Property="CA_ConfigHookRollbackRestoreLate"
+            Value="[CommonAppDataFolder]Virtio-Win\netconfig-backup.json|[VIO_CONFIG_HOOK_RESTORE]|[VIO_CONFIG_HOOK_ARMED]|[VIO_CONFIG_HOOK_CONSUME]" />
 	<CustomAction Id="CA_ScheduleReboot"
             Property="REBOOT"
             Value="Force"

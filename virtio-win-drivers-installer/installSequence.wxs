@@ -9,12 +9,169 @@
         </InstallUISequence>
         <InstallExecuteSequence>
             <AllocateRegistrySpace Condition="NOT Installed" />
-            <Custom Action='CA_RestoreVIOConfig' Before='InstallFinalize' Condition="NOT Installed" />
-            <Custom Action='CA_RestoreVIOConfigProperty' Before='CA_RestoreVIOConfig' />
-            <Custom Action='CA_SaveVIOConfig' After='InstallInitialize' Condition='Installed AND REMOVE="ALL"' />
-            <Custom Action='CA_SaveVIOConfigProperty' Before='CA_SaveVIOConfig' />
-            <Custom Action='CA_RollbackRestoreVIOConfig' After="RemoveFiles" Condition="NOT Installed" />
-            <Custom Action='CA_RollbackRestoreVIOConfigProperty' Before='CA_RollbackRestoreVIOConfig' />
+            <!-- The hop classifier, sequenced so that everything it
+                 feeds is settled before it runs and nothing it feeds
+                 runs before it. FindRelatedProducts runs first of all
+                 (sequence 25, the MajorUpgrade-authored position) and
+                 sets WIX_UPGRADE_DETECTED when a related product will
+                 be removed; AppSearch follows (50) and reads the
+                 in-place capability marker the product still fully
+                 installed wrote at its own install - the value sits in
+                 the always-installed root feature component, so it
+                 exists whatever feature selection built that product -
+                 and RemoveExistingProducts is far later (immediately
+                 after InstallInitialize, per this package's
+                 MajorUpgrade Schedule="afterInstallInitialize"), so
+                 neither the marker nor the related products can have
+                 been removed yet. This immediate CA (immediate: it
+                 runs inside the executing msiexec session, before the
+                 transaction script is built) then folds THREE answers
+                 into
+                 VIO_INPLACE_HOP, which every consumer below reads: the
+                 deferred restore pair
+                 and its rollback twin (the sequence conditions here)
+                 and the immediate ProcessPackages keep-bit decision
+                 (driverInstall.wxs, sequenced after InstallFiles):
+                 AppSearch found the capability marker, FindRelated-
+                 Products found related products to remove, and - the
+                 part a property assignment cannot do - the CA queried
+                 each detected ProductCode for its FE_network_driver
+                 feature state, so the in-place verdict additionally
+                 proves the removed product actually installed the
+                 network stack. Authored in the execute sequence only:
+                 every consumer runs there, and AppSearch/FindRelated-
+                 Products re-run there even after a full-UI pass, so
+                 the verdict is re-derived on the sequence that acts
+                 on it. Its position between AppSearch and Remove-
+                 ExistingProducts keeps it out of the deferred-before-
+                 REP window whose misuse raises MSI error 2613 on real
+                 upgrades - an immediate CA there is legal, and this
+                 one sits far from it in any case. -->
+            <Custom Action='CA_DeriveInPlaceHop' After='AppSearch' Condition="VIO_INPLACE_CAPABLE AND WIX_UPGRADE_DETECTED" />
+            <!-- The configuration capture: the NEW session exports the
+                 live netkvm configuration (via the embedded
+                 Export-NetConfig.ps1, or the VIO_CONFIG_HOOK_EXPORT
+                 replacement) into the canonical backup file, BEFORE
+                 RemoveExistingProducts runs the old product's uninstall
+                 - because only this session's code can (field versions
+                 predate the mechanism), and because the old uninstall
+                 destroys the devices that carry the configuration. An
+                 IMMEDIATE action here is the 2613-safe pattern: it
+                 generates no script and does not trip MSI error 2613,
+                 which forbids in-script actions between InstallInitialize
+                 and RemoveExistingProducts.
+
+                 The condition arms the capture for the UPGRADE-DRIVEN
+                 FIELD HOP ONLY (WIX_UPGRADE_DETECTED AND NOT
+                 VIO_INPLACE_HOP): an upgrade from an old, churning
+                 product is the one flow whose device churn destroys the
+                 configuration, and only the installing session can get
+                 ahead of it. A TRUE uninstall deliberately captures
+                 nothing - removing the product is the customer's choice
+                 to lose the product's state, and the leave-no-trace
+                 behavior is the uninstall's promise (a pre-uninstall
+                 backup belongs to the documented manual workflow). An
+                 in-place hop keeps the devices (VIO_INPLACE_HOP) - the
+                 configuration never leaves, nothing is captured, and a
+                 captured file would only hand the restore a snapshot to
+                 mis-apply over the live settings. Fresh installs have
+                 WIX_UPGRADE_DETECTED unset. VIO_CONFIG_HOOK_DISABLE
+                 silences the pair at the command line.
+                 WIX_UPGRADE_DETECTED comes from FindRelatedProducts
+                 (sequence 25, first of all here); VIO_INPLACE_HOP is set
+                 by the CA_DeriveInPlaceHop classifier above, right after
+                 AppSearch resolves the removed product's capability
+                 marker and MsiQueryFeatureState proves that product
+                 installed its network driver feature. Both are settled
+                 well before this slot in the
+                 execute sequence. -->
+            <Custom Action='CA_ConfigHookCapture' Before='RemoveExistingProducts' Condition="WIX_UPGRADE_DETECTED AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
+            <!-- The configuration restore: the DEFERRED counterpart,
+                 running SYSTEM-elevated after the new drivers are
+                 installed and the devices re-enumerated (before
+                 InstallFinalize, the same slot the legacy restore
+                 occupied), so the MAC-keyed script finds the new
+                 adapters and re-applies the captured settings.
+
+                 The condition schedules the restore ONLY on genuine
+                 upgrade sessions (WIX_UPGRADE_DETECTED) and on explicit
+                 VIO_CONFIG_HOOK_CONSUME requests:
+
+                 - A default fresh install consumes NOTHING: the restore
+                   is not scheduled at all, so a backup file left by a
+                   manual export, an earlier era or a hostile standard
+                   user can never be applied over a clean install
+                   unnoticed. Consumption on a fresh install is the
+                   operator's explicit, per-install decision
+                   (VIO_CONFIG_HOOK_CONSUME=1), and the CA then
+                   presence-checks and applies (or reports the benign
+                   miss) - see RunRestorePolicy in ConfigHook.cpp.
+                 - Upgrades from old, churning products run the restore,
+                   applying only what their own capture verified and
+                   altered (a capture that failed under the ignore
+                   policy arms nothing and the leftover is not
+                   consumed).
+                 - Upgrades from in-place-capable products are excluded
+                   (NOT VIO_INPLACE_HOP): those keep the devices, nothing
+                   to restore, and a stale backup would be mis-applied
+                   over the live configuration. -->
+            <Custom Action='CA_ConfigHookRestore' Before='InstallFinalize' Condition="(WIX_UPGRADE_DETECTED OR VIO_CONFIG_HOOK_CONSUME) AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
+            <Custom Action='CA_SetVioConfigHookArms' Before='CA_ConfigHookRestore' />
+            <!-- The rollback twin of the restore, mirroring its schedule
+                 and its consumption policy: when a field-hop install
+                 rolls back, the captured JSON is still on disk (an
+                 immediate action's file writes persist outside the
+                 transaction) and the re-created devices still carry
+                 default settings, so the twin re-applies the full
+                 configuration mid-rollback - only what this session's
+                 capture armed (or an explicit consume request named). A
+                 missing backup and an unarmed location are benign no-ops
+                 inside the CA, keeping the twin silent on rolled-back
+                 fresh installs and in-place hops. The slot (after
+                 RemoveFiles) is byte-identical to the legacy restore
+                 pair's rollback twin; the re-apply is MAC-keyed and
+                 idempotent, so it is correct against whichever adapter
+                 state exists at its moment in the rollback playback -
+                 the old product's own rollback restore (vintage viocfg
+                 IPs, at best) and this full-set one re-apply the same
+                 source configuration in either order, exactly as the
+                 hook design documents. -->
+            <Custom Action='CA_ConfigHookRollbackRestore' After='RemoveFiles' Condition="(WIX_UPGRADE_DETECTED OR VIO_CONFIG_HOOK_CONSUME) AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
+            <Custom Action='CA_SetVioConfigHookRollbackArms' Before='CA_ConfigHookRollbackRestore' />
+            <!-- The LATE rollback twin, the second pass of the same
+                 re-apply: scheduled immediately after
+                 RemoveExistingProducts so that in the rollback playback
+                 - which walks the execution sequence backwards - it runs
+                 after everything THIS PACKAGE scripted above
+                 RemoveExistingProducts has been unwound (the driver
+                 rollbacks, the file rollbacks, the first twin's own
+                 earlier pass).  The first twin above already re-applied
+                 against whatever existed at its playback moment; this
+                 pass re-applies once the new session's own undoing has
+                 settled.  What this authoring CANNOT promise is ordering
+                 against work scripted below RemoveExistingProducts - the
+                 old product's rollback-era actions sit deeper in the
+                 playback than any legal in-script position of this
+                 package (an in-script action between InstallInitialize
+                 and RemoveExistingProducts is fatal, MSI error 2613), so
+                 the engine may interleave them above or below this slot.
+                 The interrupted-install validation is the normative
+                 evidence for that ordering: its log readout records both
+                 twins (the engine's CustomActionSchedule lines name them
+                 distinctly) against the old product's rollback records,
+                 and whatever lands later than the late twin stays on the
+                 documented recovery path - the kept backup plus the
+                 idempotent script.  The script pair is check-then-set,
+                 MAC-keyed idempotent - proven by the field-hop
+                 double-apply runs - so the second pass is harmless when
+                 the first already succeeded, and both twins consume
+                 identical arm data, so an unarmed backup stays silent in
+                 both passes.  The arm row for this twin sits between it
+                 and RemoveExistingProducts - still after the capture
+                 (scheduled before RemoveExistingProducts), so the armed
+                 verdict is settled when the data is composed. -->
+            <Custom Action='CA_ConfigHookRollbackRestoreLate' After='RemoveExistingProducts' Condition="(WIX_UPGRADE_DETECTED OR VIO_CONFIG_HOOK_CONSUME) AND NOT VIO_INPLACE_HOP AND NOT VIO_CONFIG_HOOK_DISABLE" />
+            <Custom Action='CA_SetVioConfigHookRollbackArmsLate' Before='CA_ConfigHookRollbackRestoreLate' />
             <Custom Action='CA_ScheduleReboot' After='InstallFinalize' Condition='REMOVE&lt;&gt;"ALL" AND REINSTALL&lt;&gt;"" AND REINSTALLMODE&lt;&gt;""' />
         </InstallExecuteSequence>
     </Fragment>
