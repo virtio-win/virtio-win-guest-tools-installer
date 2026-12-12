@@ -147,10 +147,30 @@
              contract as the built-in pair: the named -Path parameter
              (the canonical backup file), exit code 0 on success, and a
              .ps1 file name - it is launched with powershell.exe -File,
-             which refuses any other extension. Set either on the msiexec
-             command line; Secure so the values survive the
-             UI-sequence to execute-sequence handoff (empty properties
-             stay empty, the built-in scripts run). -->
+             which refuses any other extension. Two warranty clauses the
+             launcher does not grant for free:
+             - An EXPORT replacement that exits 0 must have WRITTEN the
+               -Path backup file by the time it exits. The capture arms
+               this hop's restore only on evidence the file was produced
+               by THIS run (its write time must fall inside the
+               capture's execution window, ConfigHook.cpp): an override
+               that exits 0 without writing -Path leaves any
+               pre-existing backup un-armed and fails the capture, so
+               the check policy can stop the upgrade before removal
+               instead of restoring a stale configuration.
+             - A RESTORE replacement must be safe to RE-RUN: a rollback
+               that reaches both rollback rows invokes the same
+               replacement twice (the second pass runs late in the
+               rollback playback, after the intervening driver
+               rollbacks), and the deferred restore itself can have
+               applied once before a rollback twin replays it - the
+               script must tolerate a replay after partial success
+               against however the adapter landscape has changed in
+               between. The built-in pair is check-then-set idempotent
+               for exactly this reason.
+             Set either on the msiexec command line; Secure so the values
+             survive the UI-sequence to execute-sequence handoff (empty
+             properties stay empty, the built-in scripts run). -->
         <Property Id="VIO_CONFIG_HOOK_EXPORT" Secure="yes" />
         <Property Id="VIO_CONFIG_HOOK_RESTORE" Secure="yes" />
         <!-- The runtime escape hatch: any non-empty value silences both
