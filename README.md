@@ -103,7 +103,7 @@ The `Libraries\x64\DrvInstCA.dll` and `Libraries\x86\DrvInstCA.dll` binaries tha
 
 1. Build the project for each architecture with the Windows EWDK (Enter the EWDK `SetEnv` environment, then) `msbuild src\DrvInst\DrvInstCA\DrvInstCA.vcxproj /p:Configuration=Release /p:Platform=x64` and likewise `/p:Platform=x86`. Visual Studio with the WiX v3.11 SDK installed works as well (the project imports `Wix.NativeCA.targets`).
 
-2. Copy the outputs over the checked-in binaries: `objfre_win10_amd64\amd64\DrvInstCA.dll` -> `Libraries\x64\DrvInstCA.dll` and `objfre_win10_x86\i386\DrvInstCA.dll` -> `Libraries\x86\DrvInstCA.dll`.
+2. Copy the outputs over the checked-in binaries: `src\DrvInst\DrvInstCA\objfre_win10_amd64\amd64\DrvInstCA.dll` -> `Libraries\x64\DrvInstCA.dll` and `src\DrvInst\DrvInstCA\objfre_win10_x86\i386\DrvInstCA.dll` -> `Libraries\x86\DrvInstCA.dll` (the project's relative `OutDir` resolves under the project's own directory `src\DrvInst\DrvInstCA`, not the repository root, so the source paths of the copy commands are relative to the repository root).
 
 The project also embeds the network-configuration hook scripts: `src\Scripts\Export-NetConfig.ps1` and `src\Scripts\Restore-NetConfig.ps1` are compiled into the DLL as RCDATA resources through `ConfigHook.rc` (their executed copy), while the same source files are installed readable to `[INSTALLERDIR]Scripts\` by the MSI. The resource step declares both scripts as input dependencies, so a script-only change rebuilds the embedded copy - but the DLL must then be rebuilt and copied into `Libraries\` as above, or the shipped binary keeps the previous scripts.
 
