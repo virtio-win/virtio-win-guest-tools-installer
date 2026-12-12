@@ -90,11 +90,18 @@
     Server 2016 through Windows Server 2025).  No dependencies beyond
     built-in cmdlets.  Exit codes: 0 = export written, 1 = failure (no
     output file written).
-    Supported environments: English-locale Windows - the benign
-    'no matching objects found' read outcome is recognized by its
-    English message text (Invoke-CimRead); on a localized guest every
-    benign absence hard-fails the export instead of being read as
-    empty, which is visible and safe but not zero-exit.
+    Locale posture: the per-adapter route facts (the default routes and
+    the manually added NetMgmt routes) are read COUNT-BASED - one
+    machine-global active-table snapshot (Get-ActiveRouteSnapshot),
+    client-side filters, benign absence = a plain count of zero,
+    recognized identically on every locale.  The residual
+    benign-absence reads (an empty persistent route store, an absent
+    IPv6 interface, an address-less interface) still recognize the
+    cmdlets' 'no matching objects found' outcome by its English
+    message text (Invoke-CimRead) and are supported on English-locale
+    Windows: on a localized guest those specific absences hard-fail
+    the export instead of being read as empty, which is visible and
+    safe but not zero-exit.
 #>
 
 [CmdletBinding(PositionalBinding = $false)]
@@ -185,7 +192,12 @@ function Invoke-CimRead {
     # The no-match outcome is recognized by its ENGLISH message text;
     # supported environments are English-locale Windows (see the NOTES)
     # - on a localized guest a benign absence hard-fails the export
-    # instead of being read as empty, the safe direction.
+    # instead of being read as empty, the safe direction.  (The
+    # per-adapter route reads no longer pass through here at all: they
+    # are count-based filters over one active-table snapshot, precisely
+    # because their benign absences - no default route, no manually
+    # added routes - must not depend on any message text.  See
+    # Get-ActiveRouteSnapshot.)
     param([string]$Context, [scriptblock]$Query)
     try {
         return & $Query
@@ -277,6 +289,55 @@ function Get-PersistentRouteKeys {
     return $keys
 }
 
+function Get-ActiveRouteSnapshot {
+    # One machine-global read of the ACTIVE route table - the base of
+    # every per-adapter route fact in this export: the default routes
+    # and the manually added NetMgmt routes are client-side filters
+    # over this one snapshot (Export-AddressFamily).  A booted Windows
+    # always carries its loopback/pseudo-interface routes in the active
+    # store, so this read can never end in the cmdlets' 'no matching
+    # objects found' outcome - a REAL read failure still aborts the
+    # export through Invoke-CimRead.  The per-adapter absences that DO
+    # happen - an adapter with no default route, an adapter with no
+    # manually added routes - are therefore plain counts of zero from
+    # the snapshot, recognized identically on every display locale,
+    # with no error-message text matched anywhere (the residual
+    # English-text recognition lives in Invoke-CimRead for the reads
+    # that kept it).
+    # A single snapshot also gives the whole capture one consistent
+    # point in time: the default-route and manual-route facts of every
+    # adapter come from the same table read, and the store
+    # classification happens immediately, under the PERSISTENT-store
+    # stability re-read in main (the one store whose mid-capture change
+    # could misclassify - see the snapshot comment there).
+    param([string]$Context)
+    return ConvertTo-Array -Value (Invoke-CimRead -Context "$Context (active route table, Get-NetRoute)" -Query {
+        Get-NetRoute -ErrorAction Stop
+    })
+}
+
+function Test-RoutePrefixIsIPv6 {
+    # The address family of a route prefix, from the prefix text
+    # itself: an IPv6 prefix ALWAYS contains a colon ('::/0',
+    # 'fe80::/64'), an IPv4 prefix NEVER does.  The client-side route
+    # filters use this instead of depending on whether the provider
+    # surfaces an AddressFamily field on the row objects.
+    param([string]$Prefix)
+    return ("$Prefix").Contains(':')
+}
+
+function Test-SameKeySet {
+    # True iff two identity sets (hashtables whose keys are the string
+    # identities built by Get-PersistentRouteKeys - InterfaceIndex plus
+    # the normalized route key) describe the very same entry set.
+    param([hashtable]$Before, [hashtable]$After)
+    if ($Before.Count -ne $After.Count) { return $false }
+    foreach ($key in $Before.Keys) {
+        if (-not $After.ContainsKey($key)) { return $false }
+    }
+    return $true
+}
+
 # ---------------------------------------------------------------------------
 # Per-address-family capture
 # ---------------------------------------------------------------------------
@@ -292,7 +353,13 @@ function Export-AddressFamily {
     # $SettingId is the interface GUID from
     # Win32_NetworkAdapterConfiguration - it names the per-interface
     # Tcpip/Tcpip6 registry keys the DNS origin is read from.
-    param($Adapter, [string]$AddressFamily, [hashtable]$PersistentKeys, [string]$SettingId)
+    # $PersistentKeys is the (interface-scoped) persistent-store
+    # classification snapshot; $ActiveRoutes is the machine-global
+    # active-table snapshot both per-adapter route reads below filter -
+    # a missing default route and a missing manual-route set are COUNTS
+    # of zero out of it, never a caught error message (see
+    # Get-ActiveRouteSnapshot).
+    param($Adapter, [string]$AddressFamily, [hashtable]$PersistentKeys, $ActiveRoutes, [string]$SettingId)
 
     $context = "adapter $($Adapter.MacAddress) ($($Adapter.Name)), $AddressFamily"
     $defaultPrefix = '0.0.0.0/0'
@@ -354,8 +421,14 @@ function Export-AddressFamily {
     # 0.0.0.0 mask 0.0.0.0 <gw>', no -p) must restore active-only, not
     # be pinned into the persistent store where the next reboot would
     # keep what the source machine had thrown away.
-    $defaultRoutes = ConvertTo-Array -Value (Invoke-CimRead -Context "$context (Get-NetRoute $defaultPrefix)" -Query {
-        Get-NetRoute -InterfaceIndex $Adapter.ifIndex -DestinationPrefix $defaultPrefix -ErrorAction Stop
+    # The read itself is a COUNT-BASED filter over the active-table
+    # snapshot: 'no default route on this adapter' is the plain count
+    # zero below - never a 'found' outcome recognized by (localized)
+    # error text, which used to hard-fail the export on any guest that
+    # was not English-locale.
+    $defaultRoutes = @($ActiveRoutes | Where-Object {
+        ([int]$_.InterfaceIndex -eq [int]$Adapter.ifIndex) -and
+        ("$($_.DestinationPrefix)" -eq $defaultPrefix)
     })
     $gateways = @($defaultRoutes |
         Where-Object { "$($_.Protocol)" -eq 'NetMgmt' } |
@@ -418,8 +491,16 @@ function Export-AddressFamily {
     # the gateway classification above: another adapter's persistent
     # route to the same prefix must never classify this adapter's
     # active-only route as persistent.
-    $routes = ConvertTo-Array -Value (Invoke-CimRead -Context "$context (Get-NetRoute -Protocol NetMgmt)" -Query {
-        Get-NetRoute -InterfaceIndex $Adapter.ifIndex -AddressFamily $AddressFamily -Protocol NetMgmt -ErrorAction Stop
+    # Count-based like the default-route read: 'no manually added
+    # routes' - the overwhelmingly common case - is the plain count
+    # zero below, on every display locale, never an error outcome.
+    # The family of a route is derived from its prefix text
+    # (Test-RoutePrefixIsIPv6): an IPv6 prefix always contains a colon,
+    # an IPv4 prefix never does.
+    $routes = @($ActiveRoutes | Where-Object {
+        ([int]$_.InterfaceIndex -eq [int]$Adapter.ifIndex) -and
+        ("$($_.Protocol)" -eq 'NetMgmt') -and
+        ((Test-RoutePrefixIsIPv6 -Prefix "$($_.DestinationPrefix)") -eq ($AddressFamily -eq 'IPv6'))
     })
     $staticRoutes = @($routes |
         Where-Object { "$($_.DestinationPrefix)" -ne $defaultPrefix } |
@@ -451,21 +532,34 @@ function Export-AddressFamily {
 # ---------------------------------------------------------------------------
 
 function Export-Adapter {
-    param($Adapter, [hashtable]$PersistentKeys)
+    param($Adapter, [hashtable]$PersistentKeys, $ActiveRoutes)
 
     $mac = "$($Adapter.MacAddress)"
     $context = "adapter $mac ($($Adapter.Name))"
 
-    # --- bindings: exactly one state object per component -----------
+    # --- bindings: exactly one state row for THIS adapter's name ----
+    # Identity, never pattern: -Name on Get-NetAdapterBinding is a
+    # WILDCARD pattern, so a connection name containing '[' or ']' (a
+    # name this mechanism can itself restore) would silently capture
+    # ANOTHER adapter's binding state ('Ethernet [1]' matches
+    # 'Ethernet 1') and the restore would then faithfully apply the
+    # wrong state.  The rows are therefore listed per component for
+    # the whole machine and THE row whose Name string EQUALS this
+    # adapter's name is selected - a string comparison, never a
+    # match.  Connection names are unique, so exactly one row is the
+    # only correct outcome.
     $bindings = @()
     foreach ($component in $Components) {
-        $binding = Get-SingleResult -Context "$context, binding '$component'" -Result (
-            Invoke-CimRead -Context "$context, binding '$component' (Get-NetAdapterBinding)" -Query {
-                Get-NetAdapterBinding -Name $Adapter.Name -ComponentID $component -ErrorAction Stop
-            }) -What "binding state object for component '$component'"
+        $bindingRows = ConvertTo-Array -Value (Invoke-CimRead -Context "$context, binding '$component' (Get-NetAdapterBinding)" -Query {
+            Get-NetAdapterBinding -ComponentID $component -ErrorAction Stop
+        })
+        $own = @($bindingRows | Where-Object { "$($_.Name)" -eq "$($Adapter.Name)" })
+        if ($own.Count -ne 1) {
+            Fail-Export -Context "$context, binding '$component'" -Reason "expected exactly one binding state row for the exact connection name '$($Adapter.Name)', got $($own.Count) - the binding state cannot be captured."
+        }
         $bindings += [PSCustomObject]@{
             ComponentID = $component
-            Enabled     = [bool]$binding.Enabled
+            Enabled     = [bool]$own[0].Enabled
         }
     }
 
@@ -491,8 +585,8 @@ function Export-Adapter {
     if ($null -ne $netBiosOption) { $netBiosOption = [int]$netBiosOption }
     $settingId = "$($wmiConfig.SettingID)"
 
-    $ipv4 = Export-AddressFamily -Adapter $Adapter -AddressFamily 'IPv4' -PersistentKeys $PersistentKeys -SettingId $settingId
-    $ipv6 = Export-AddressFamily -Adapter $Adapter -AddressFamily 'IPv6' -PersistentKeys $PersistentKeys -SettingId $settingId
+    $ipv4 = Export-AddressFamily -Adapter $Adapter -AddressFamily 'IPv4' -PersistentKeys $PersistentKeys -ActiveRoutes $ActiveRoutes -SettingId $settingId
+    $ipv6 = Export-AddressFamily -Adapter $Adapter -AddressFamily 'IPv6' -PersistentKeys $PersistentKeys -ActiveRoutes $ActiveRoutes -SettingId $settingId
 
     return [PSCustomObject]@{
         MacAddress           = $mac
@@ -533,7 +627,29 @@ if (@($Components).Count -eq 0) {
     exit 1
 }
 try {
-    $Path = [System.IO.Path]::GetFullPath($Path)
+    # PowerShell's own filesystem location decides where a RELATIVE
+    # -Path lands: [System.IO.Path]::GetFullPath resolves against the
+    # .NET process's working directory, which does not follow
+    # Set-Location - an operator starting in C:\A, switching to C:\B
+    # and passing '-Path .\netconfig-backup.json' must get B's file,
+    # not a surprise backup in A.  The engine's own resolver handles
+    # PSDrive mappings, relative segments and paths to files that do
+    # not exist yet (the backup is about to be created), so the echoed
+    # output-file line below is the truth about where the backup
+    # lands.
+    # The resolver also accepts OTHER providers' paths (a registry
+    # PSDrive path resolves to its provider-internal form instead of
+    # failing), so the provider is explicitly required to be the
+    # FileSystem here - otherwise a non-filesystem path would create a
+    # garbage directory and 'publish' the backup inside it while the
+    # exit code still said success.
+    $pathProvider = $null
+    $pathDrive = $null
+    $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$pathProvider, [ref]$pathDrive)
+    if ("$($pathProvider.Name)" -ne 'FileSystem') {
+        Write-Host "EXPORT FAILED: -Path '$Path' does not name a filesystem location - its provider is '$($pathProvider.Name)'." -ForegroundColor Red
+        exit 1
+    }
 } catch {
     Write-Host "EXPORT FAILED: -Path '$Path' is not a valid file path: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
@@ -574,13 +690,35 @@ foreach ($adapter in $adapters) {
     Write-Host ("  found: {0}  '{1}'  ({2})" -f $adapter.MacAddress, $adapter.Name, $adapter.InterfaceDescription)
 }
 
-# One persistent-store snapshot for the whole export (the store view is
-# machine-global; taking it once also closes the classification window
-# against routes added mid-capture).  Only taken when there is something
-# to classify: on an -AllowEmpty empty capture the read is useless, and a
-# machine whose NetTCPIP view is unhealthy must not fail the empty
-# capture path it exists to protect.
+# The route facts of this capture come from ONE point in time: the
+# active-route table first (Get-ActiveRouteSnapshot - the base of every
+# per-adapter default-route and manual-route read), then the
+# persistent-store keys (the store classification source).  The
+# document is a point-in-time capture by design: active-table rows are
+# frozen as they were read, and post-snapshot active churn (a lease
+# renewal, an APIPA transition on a DHCP interface, a route the stack
+# re-learns) cannot corrupt it - the captured rows describe the
+# machine as it stood at the read, and the restore tolerates
+# state-that-changed-since by construction.  What CAN corrupt the
+# document is a PERSISTENT-store change between the persistent
+# snapshot and the live reads: a route that went persistent inside
+# that window would be captured from the live view but classified by
+# the stale keys - written 'Active', restored active-only, silently
+# gone after the target's next reboot.  The PERSISTENT stability
+# re-read after the per-adapter loop closes exactly that window and
+# fails the export loudly on any drift.  (An earlier round re-read
+# the active table too and deterministically failed real field-hop
+# upgrades whenever a DHCP interface settled its lease mid-capture -
+# proven live on the adversarial lane: three APIPA 'Local' routes
+# appearing on one interface inside the window - an over-broad guard,
+# removed.)
+# Only taken when there is something to classify: on an -AllowEmpty
+# empty capture the reads are useless, and a machine whose NetTCPIP
+# view is unhealthy must not fail the empty capture path it exists to
+# protect.
 if (@($adapters).Count -gt 0) {
+    $activeRoutes = Get-ActiveRouteSnapshot -Context 'route capture'
+    Write-Host ("  active route table: {0} entr(y/ies)" -f @($activeRoutes).Count)
     $persistentKeys = Get-PersistentRouteKeys -Context 'route store classification'
     Write-Host ("  persistent route store: {0} entr(y/ies)" -f $persistentKeys.Count)
 }
@@ -589,7 +727,21 @@ $exported = @()
 foreach ($adapter in $adapters) {
     Write-Host ''
     Write-Host ("Capturing adapter {0} ('{1}')..." -f $adapter.MacAddress, $adapter.Name)
-    $exported += Export-Adapter -Adapter $adapter -PersistentKeys $persistentKeys
+    $exported += Export-Adapter -Adapter $adapter -PersistentKeys $persistentKeys -ActiveRoutes $activeRoutes
+}
+
+# --- persistent-store stability: the classification keys must still
+# describe the machine the capture just read.  A persistent entry that
+# appeared (or vanished) between the persistent snapshot and this
+# re-read means a captured live route could carry a stale store class -
+# the misclassification above.  The export fails visibly instead of
+# writing that file (nothing was written yet): a re-run captures the
+# settled state.
+if (@($adapters).Count -gt 0) {
+    $persistentAfter = Get-PersistentRouteKeys -Context 'route store classification (stability re-read)'
+    if (-not (Test-SameKeySet -Before $persistentKeys -After $persistentAfter)) {
+        Fail-Export -Context 'route store stability' -Reason 'the persistent route store changed while the adapters were being read - a route captured from the live table could have been classified against a stale store view. Re-run the export after the route table settles.'
+    }
 }
 
 # --- write the file (only now that every read succeeded) ------------
@@ -603,10 +755,48 @@ $document = [PSCustomObject]@{
 
 $parent = Split-Path -Parent $Path
 if ($parent -and -not (Test-Path -LiteralPath $parent)) {
-    try {
-        New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
-    } catch {
-        Fail-Export -Context "output directory '$parent'" -Reason "cannot create it: $($_.Exception.Message)"
+    # The CANONICAL backup directory (beneath ProgramData) is the only
+    # directory the installer's explicit-consume flow can ever read:
+    # VIO_CONFIG_HOOK_CONSUME applies [CommonAppDataFolder]Virtio-Win\
+    # netconfig-backup.json, and the apply side refuses any directory
+    # that is not owned by SYSTEM/Administrators or that grants other
+    # principals write access (ConfigHook.cpp) - a directory created
+    # with the inherited, standard-user-appendable ProgramData ACLs
+    # would make a manually exported backup unconsumable.  When THIS
+    # script has to create that directory it is created hardened at
+    # birth - the same protected SYSTEM/Administrators-only descriptor
+    # the installer creates it with - so a manual pre-upgrade export on
+    # a clean machine is immediately usable by an explicit consume
+    # install, with no provisioning step in between.  Custom
+    # (non-canonical) -Path directories keep the plain creation: the
+    # consume flow never reads them.  A PRE-EXISTING directory is never
+    # re-ACLed by the exporter - its trust verdict stays with the
+    # consumer - so a legacy inherited-ACL Virtio-Win directory is
+    # refused by the consume flow exactly as before; deleting it and
+    # re-running this script re-creates it hardened.
+    $canonicalParent = Join-Path $env:ProgramData 'Virtio-Win'
+    if (([System.IO.Path]::GetFullPath("$parent")).TrimEnd('\') -ieq ([System.IO.Path]::GetFullPath("$canonicalParent")).TrimEnd('\')) {
+        try {
+            $di = New-Object System.Security.AccessControl.DirectorySecurity
+            $di.SetAccessRuleProtection($true, $false)
+            foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
+                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    (New-Object System.Security.Principal.SecurityIdentifier($sid)),
+                    'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+                $di.AddAccessRule($rule)
+            }
+            $di.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+            $null = [System.IO.Directory]::CreateDirectory($parent, $di)
+        } catch {
+            Fail-Export -Context "output directory '$parent'" -Reason "creating it with the hardened SYSTEM/Administrators-only security descriptor failed: $($_.Exception.Message)"
+        }
+        Write-Host "  the backup directory '$parent' was created with the SYSTEM/Administrators-only security descriptor (a backup written there is consumable by an explicit VIO_CONFIG_HOOK_CONSUME install)"
+    } else {
+        try {
+            New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
+        } catch {
+            Fail-Export -Context "output directory '$parent'" -Reason "cannot create it: $($_.Exception.Message)"
+        }
     }
 }
 
