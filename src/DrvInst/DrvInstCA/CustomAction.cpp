@@ -33,7 +33,79 @@
 LPCWSTR vcsInstallDriverQuery =
 L"SELECT `DriverInstallTable`.`Component`, `DriverInstallTable`.`FileName`, `DriverInstallTable`.`Directory`, `DriverInstallTable`.`Flags`, `DriverInstallTable`.`Sequence` FROM `DriverInstallTable` ORDER BY `Sequence`";
 enum eInstallDriverQuery { feqComponent = 1, feqFileName, feqDirectory, feqFlags, feqSequence };
+
+// The same driver rows ProcessPackages schedules, joined with the
+// standard FeatureComponents table to ask one question per row: which
+// FEATURE carries this component's driver.  The derivation custom
+// action turns the answer into per-feature ownership proofs against
+// the removed product(s) (see DeriveInPlaceHop); ProcessPackages turns
+// the proven features back into per-component keep decisions through
+// the same join.  MSI SQL resolves the underscore names of the
+// FeatureComponents columns (Feature_, Component_) exactly as the
+// table defines them.
+LPCWSTR vcsDriverFeatureOwnershipQuery =
+L"SELECT `DriverInstallTable`.`Component`, `FeatureComponents`.`Feature_` FROM `DriverInstallTable`, `FeatureComponents` WHERE `DriverInstallTable`.`Component` = `FeatureComponents`.`Component_`";
+enum eDriverFeatureOwnershipQuery { feqOwnerComponent = 1, feqOwnerFeature };
+
 const UINT COST_DRIVER_EXCEPTION = 200000;
+
+// The one feature the hop verdict is nested on (DeriveInPlaceHop):
+// the network driver feature that managed the devices the hook pair
+// exists to protect.  Hardcoded like the derivation's other two
+// inputs - it is cross-referenced against the built feature table by
+// the test-suite guards on every packaging.
+const wchar_t* FEATURE_NETWORK_DRIVER = L"FE_network_driver";
+
+// One feature's ownership verdict, accumulated across every ProductCode
+// in WIX_UPGRADE_DETECTED: bInstalled means at least one related
+// product answered LOCAL or SOURCE (it verifiably carried the feature
+// locally); bQueryFailed means at least one query on this feature
+// answered UNKNOWN or INVALIDARG (the state is unprovable).  ADVERTISED
+// and ABSENT fold into neither - a related product that does not carry
+// the feature locally is a legitimate 'no', never an error.
+struct FeatureOwnership
+{
+    bool bInstalled;
+    bool bQueryFailed;
+    FeatureOwnership() : bInstalled(false), bQueryFailed(false) {}
+};
+
+// One MsiQueryFeatureState call for one (related product, feature)
+// pair, logged, and folded into the feature's accumulated ownership
+// verdict.  Idempotent per pair: the network feature is probed
+// unconditionally per product AND appears in the driver-join pairs
+// once per network driver component, so the pair set guards against
+// re-querying and re-logging the same pair (the '|' key separator is
+// inside the GUID/identifier worlds - ProductCode GUIDs and feature
+// identifiers cannot contain it).
+static void QueryFeatureOwnership(
+    const wchar_t* pwzProduct,
+    const wchar_t* pwzFeature,
+    std::map<std::wstring, FeatureOwnership>& featureVerdicts,
+    std::set<std::wstring>& queriedPairs)
+{
+    std::wstring pairKey(pwzProduct);
+    pairKey += L'|';
+    pairKey += pwzFeature;
+    if (queriedPairs.count(pairKey) != 0)
+    {
+        return;
+    }
+    queriedPairs.insert(pairKey);
+
+    INSTALLSTATE FeatureState = ::MsiQueryFeatureStateW(pwzProduct, pwzFeature);
+    WcaLog(LOGMSG_STANDARD, "MsiQueryFeatureState('%ws', '%ws') = %d.", pwzProduct, pwzFeature, static_cast<int>(FeatureState));
+
+    FeatureOwnership& verdict = featureVerdicts[pwzFeature];
+    if (FeatureState == INSTALLSTATE_LOCAL || FeatureState == INSTALLSTATE_SOURCE)
+    {
+        verdict.bInstalled = true;
+    }
+    else if (FeatureState == INSTALLSTATE_UNKNOWN || FeatureState == INSTALLSTATE_INVALIDARG)
+    {
+        verdict.bQueryFailed = true;
+    }
+}
 
 
 static HRESULT Install(const PCWSTR filename, bool* bReboorNeeded);
@@ -86,6 +158,46 @@ static HRESULT Uninstall(const PCWSTR filename, bool* bReboorNeeded, bool bKeepD
  * installed - impossible while FindRelatedProducts just found it,
  * but treated as an error anyway) and INVALIDARG count as failed
  * queries.
+ *
+ * PER-FEATURE ownership (the same derivation, extended): the network
+ * verdict above classifies the HOP as a whole, but the rollback keep
+ * that rides the hop is PER COMPONENT - applying one product-global
+ * keep bit to every driver row would keep, on a rolled-back upgrade,
+ * the packages of features the removed product never installed (a
+ * product installed with Storage deselected churns nothing for
+ * viostor; keeping the new product's staged viostor on rollback
+ * would orphan a package nobody owns), while the old product's own
+ * rollback re-binds only what it owned anyway.  So this action also
+ * walks the DRIVER rows the new product installs
+ * (vcsDriverFeatureOwnershipQuery: DriverInstallTable joined with
+ * FeatureComponents) and asks, for every FEATURE that carries a
+ * driver, the same MsiQueryFeatureState question it asks for the
+ * network feature.  The proofs fold feature-wise across the related
+ * products exactly like the network probe (>=1 LOCAL/SOURCE proves
+ * ownership; any UNKNOWN/INVALIDARG on that feature makes it
+ * unprovable - fail-closed PER FEATURE: one feature's unprovability
+ * never condemns another's), and the proven set is published as
+ * VIO_INPLACE_KEEP_FEATURES (semicolon-separated feature names -
+ * MSI identifiers cannot contain ';' - and unwritten when nothing
+ * proved).  ProcessPackages reads it and applies the keep bit per
+ * driver row: a row is kept on install rollback iff the hop gate is
+ * set AND one of the row's features was proven owned.  The hop
+ * signal and every consumer it had before are unchanged; this only
+ * refines the per-row data the gate feeds.
+ *
+ * The publication ORDER carries a refusal: VIO_INPLACE_KEEP_FEATURES
+ * is written BEFORE VIO_INPLACE_HOP, and a failed keep-property
+ * write refuses the hop outright.  Publishing a hop whose rollback
+ * twin would find no keep data would suppress the save/restore pair
+ * while arming nothing on the rollback - the worst degraded corner;
+ * this order degrades to the safe one instead (keep data published
+ * with the hop unset only means the field machinery runs over kept
+ * devices - a harmless overlap: the capture snapshots settings that
+ * are still live, and the idempotent restore re-applies them onto
+ * the devices that never left).  A failed join walk is refused the
+ * same way: a verdict its own data cannot support is not published
+ * - the branch logs and leaves both properties unset, the field
+ * classification, exactly like every other unprovable input.
  */
 UINT __stdcall DeriveInPlaceHop(
     MSIHANDLE hInstall
@@ -97,6 +209,14 @@ UINT __stdcall DeriveInPlaceHop(
     LPWSTR pwzUpgradeDetected = NULL;
     bool bNetworkFeatureInstalled = false;
     bool bQueryFailed = false;
+    // Every object with live state for the per-feature half of the
+    // derivation lives at the top of the function: the many degraded
+    // branches below jump to LExit, and no jump may cross a live
+    // initialization of a variable still in scope at the label.
+    std::vector<std::pair<std::wstring, std::wstring>> driverFeaturePairs;
+    std::map<std::wstring, FeatureOwnership> featureVerdicts;
+    std::set<std::wstring> queriedPairs;
+    std::wstring keepFeatures;
 
     hr = WcaInitialize(hInstall, "DeriveInPlaceHop");
     ExitOnFailure(hr, "Failed to initialize");
@@ -143,6 +263,70 @@ UINT __stdcall DeriveInPlaceHop(
     // buffer is owned and writable, so each GUID is isolated in place
     // by replacing its ';' separator with a null terminator, then
     // restored; the loop then continues after the separator.
+    //
+    // Per related product, TWO probes run through the same folding
+    // helper: the network feature's OWN probe first (unconditional -
+    // the hop verdict is nested on it even in a product that carries
+    // no driver rows), then every feature that carries one of the
+    // driver components this product installs (the pairs collected
+    // below).  The helper logs each unique (product, feature) query
+    // once - including the network probe, in the exact line shape
+    // the log has always carried - so the upgrade log names every
+    // input the verdict was built from.
+    // The driver-row/feature pairs this package installs, collected
+    // once from the database and then probed per related product.  A
+    // failed walk below refuses the whole verdict (the degraded exits
+    // jump to LExit with the failure converted per the contract).
+    if (S_OK == WcaTableExists(L"DriverInstallTable"))
+    {
+        PMSIHANDLE hOwnershipView = NULL;
+        PMSIHANDLE hOwnershipRec = NULL;
+        hr = WcaOpenExecuteView(vcsDriverFeatureOwnershipQuery, &hOwnershipView);
+        if (FAILED(hr))
+        {
+            // The per-feature half of the verdict is unprovable
+            // wholesale: the pairs that feed it cannot be enumerated.
+            // Refused like every other unprovable input - logged, the
+            // branch converts its failure, and the field classification
+            // stands (neither property is ever written).
+            WcaLog(LOGMSG_STANDARD, "Failed to enumerate the driver feature rows (0x%x) - cannot prove per-feature ownership for the rollback keep - not an in-place hop.", hr);
+            hr = S_OK;
+            goto LExit;
+        }
+        while (S_OK == (hr = WcaFetchRecord(hOwnershipView, &hOwnershipRec)))
+        {
+            LPWSTR pwzOwnerComponent = NULL;
+            LPWSTR pwzOwnerFeature = NULL;
+            hr = WcaGetRecordFormattedString(hOwnershipRec, feqOwnerComponent, &pwzOwnerComponent);
+            if (FAILED(hr))
+            {
+                WcaLog(LOGMSG_STANDARD, "Failed to read a driver feature row's component (0x%x) - cannot prove per-feature ownership for the rollback keep - not an in-place hop.", hr);
+                ReleaseStr(pwzOwnerComponent);
+                hr = S_OK;
+                goto LExit;
+            }
+            hr = WcaGetRecordFormattedString(hOwnershipRec, feqOwnerFeature, &pwzOwnerFeature);
+            if (FAILED(hr))
+            {
+                WcaLog(LOGMSG_STANDARD, "Failed to read a driver feature row's feature (0x%x) - cannot prove per-feature ownership for the rollback keep - not an in-place hop.", hr);
+                ReleaseStr(pwzOwnerComponent);
+                ReleaseStr(pwzOwnerFeature);
+                hr = S_OK;
+                goto LExit;
+            }
+            driverFeaturePairs.push_back(std::make_pair(std::wstring(pwzOwnerComponent), std::wstring(pwzOwnerFeature)));
+            ReleaseStr(pwzOwnerComponent);
+            ReleaseStr(pwzOwnerFeature);
+        }
+        if (E_NOMOREITEMS != hr)
+        {
+            WcaLog(LOGMSG_STANDARD, "The driver feature row walk ended in an error (0x%x) - cannot prove per-feature ownership for the rollback keep - not an in-place hop.", hr);
+            hr = S_OK;
+            goto LExit;
+        }
+        hr = S_OK;
+    }
+
     for (wchar_t* pwzProduct = pwzUpgradeDetected; *pwzProduct != L'\0'; )
     {
         wchar_t* pwzSeparator = pwzProduct;
@@ -153,19 +337,83 @@ UINT __stdcall DeriveInPlaceHop(
         wchar_t wchSaved = *pwzSeparator;
         *pwzSeparator = L'\0';
 
-        INSTALLSTATE FeatureState = ::MsiQueryFeatureStateW(pwzProduct, L"FE_network_driver");
-        WcaLog(LOGMSG_STANDARD, "MsiQueryFeatureState('%ws', 'FE_network_driver') = %d.", pwzProduct, static_cast<int>(FeatureState));
+        QueryFeatureOwnership(pwzProduct, FEATURE_NETWORK_DRIVER, featureVerdicts, queriedPairs);
+        for (const auto& driverFeaturePair : driverFeaturePairs)
+        {
+            QueryFeatureOwnership(pwzProduct, driverFeaturePair.second.c_str(), featureVerdicts, queriedPairs);
+        }
 
-        if (FeatureState == INSTALLSTATE_LOCAL || FeatureState == INSTALLSTATE_SOURCE)
-        {
-            bNetworkFeatureInstalled = true;
-        }
-        else if (FeatureState == INSTALLSTATE_UNKNOWN || FeatureState == INSTALLSTATE_INVALIDARG)
-        {
-            bQueryFailed = true;
-        }
         *pwzSeparator = wchSaved;
         pwzProduct = (wchSaved == L'\0') ? pwzSeparator : pwzSeparator + 1;
+    }
+
+    // Fold the network feature's accumulated answers into the verdict
+    // locals the hop gates below read - the same inputs, the same
+    // classification the derivation always had.  (The network feature
+    // was probed unconditionally per product, so the entry exists.)
+    bNetworkFeatureInstalled = featureVerdicts[FEATURE_NETWORK_DRIVER].bInstalled;
+    bQueryFailed = featureVerdicts[FEATURE_NETWORK_DRIVER].bQueryFailed;
+
+    // Name each non-network feature's verdict for the log: the
+    // per-component rollback data must be as diagnosable as the hop
+    // itself, and one line per feature carries every fold (the
+    // network feature is deliberately skipped - its story is told by
+    // the hop lines above and below, and its probes already printed).
+    for (const auto& featureVerdict : featureVerdicts)
+    {
+        if (featureVerdict.first == FEATURE_NETWORK_DRIVER)
+        {
+            continue;
+        }
+        if (featureVerdict.second.bQueryFailed)
+        {
+            WcaLog(LOGMSG_STANDARD, "A feature-state query failed for feature '%ws' - cannot prove the removed product(s) installed it - its driver components are NOT kept on an install rollback (fail-closed).", featureVerdict.first.c_str());
+        }
+        else if (featureVerdict.second.bInstalled)
+        {
+            WcaLog(LOGMSG_STANDARD, "A related product installed feature '%ws' - its driver components stay kept on an install rollback.", featureVerdict.first.c_str());
+        }
+        else
+        {
+            WcaLog(LOGMSG_STANDARD, "No related product installed feature '%ws' - its driver components are not kept on an install rollback (field rollback).", featureVerdict.first.c_str());
+        }
+    }
+
+    // Publish the proven-ownership set BEFORE the hop, per the
+    // publication-order refusal in the header comment: the keep data
+    // is the hop's own premise on the rollback path, so it is written
+    // first and a failed write refuses the hop outright.
+    for (const auto& featureVerdict : featureVerdicts)
+    {
+        if (featureVerdict.second.bInstalled && !featureVerdict.second.bQueryFailed)
+        {
+            if (!keepFeatures.empty())
+            {
+                keepFeatures += L';';
+            }
+            keepFeatures += featureVerdict.first;
+        }
+    }
+    if (!keepFeatures.empty())
+    {
+        WcaLog(LOGMSG_STANDARD, "Install-rollback keep features = '%ws'.", keepFeatures.c_str());
+        hr = WcaSetProperty(L"VIO_INPLACE_KEEP_FEATURES", keepFeatures.c_str());
+        if (FAILED(hr))
+        {
+            WcaLog(LOGMSG_STANDARD, "Failed to set the VIO_INPLACE_KEEP_FEATURES property (0x%x) - the per-component keep data cannot be published, so the hop verdict is refused (field classification).", hr);
+            hr = S_OK;
+            goto LExit;
+        }
+    }
+    else
+    {
+        // Nothing proved anywhere.  The invariant worth stating: the
+        // network feature is itself a member of this set whenever its
+        // own verdict is proven, so an empty set here implies the
+        // network verdict failed its gate too - the hop gates below
+        // refuse, and the world settles as the pure field
+        // classification with neither property written.
+        WcaLog(LOGMSG_STANDARD, "Install-rollback keep features = none.");
     }
 
     if (bQueryFailed)
@@ -221,6 +469,7 @@ UINT __stdcall ProcessPackages(
     LPWSTR pwzShortcutPath = NULL;
     LPWSTR pwzUpgradingProductCode = NULL;
     LPWSTR pwzVioInPlaceHop = NULL;
+    LPWSTR pwzKeepFeatures = NULL;
     int iFlags = 0;
     int iSequence = 0;
     int cInstallDrivers = 0;
@@ -229,6 +478,11 @@ UINT __stdcall ProcessPackages(
     bool bInPlaceHop = false;
     INSTALLSTATE isInstalled;
     INSTALLSTATE isAction;
+    // The per-component rollback-keep state, declared at the top for
+    // the same reason as DeriveInPlaceHop's locals: the early exits
+    // above and below jump to LExit across this function's whole span.
+    std::set<std::wstring> keepFeatureSet;
+    std::set<std::wstring> keptComponents;
 
     hr = WcaInitialize(hInstall, "ProcessPackages");
     ExitOnFailure(hr, "Failed to initialize ProcessPackages");
@@ -276,10 +530,10 @@ UINT __stdcall ProcessPackages(
     // THIS install rolls back, the rollback must keep them as well
     // instead of deleting the devnodes mid-failure (the old product's
     // RollbackUninstall then re-binds the old driver over the
-    // still-present devices). The decision has to be captured here,
-    // into the install CustomActionData that the deferred actions and
-    // their rollback twins consume - a deferred or rollback CA cannot
-    // read session properties at execution time. During
+    // still-present devices). The GATE must be captured here, into the
+    // install CustomActionData that the deferred actions and their
+    // rollback twins consume - a deferred or rollback CA cannot read
+    // session properties at execution time. During
     // RemoveExistingProducts this session is the OLD product's, where
     // WIX_UPGRADE_DETECTED stays empty (its upgrade detection cannot
     // see the newer product as removable), so the CA leaves the
@@ -292,7 +546,87 @@ UINT __stdcall ProcessPackages(
     ExitOnFailure(hr, "failed to read the VIO_INPLACE_HOP property");
     bInPlaceHop = (pwzVioInPlaceHop && *pwzVioInPlaceHop != L'\0');
     WcaLog(LOGMSG_STANDARD, "VIO_INPLACE_HOP = '%ws'.", pwzVioInPlaceHop);
-    WcaLog(LOGMSG_STANDARD, "Keep devices on install rollback = '%ws'.", bInPlaceHop ? L"yes" : L"no");
+    WcaLog(LOGMSG_STANDARD, "Keep devices on install rollback (the hop gate) = '%ws'.", bInPlaceHop ? L"yes" : L"no");
+
+    // The PER-COMPONENT refinement of that gate: DeriveInPlaceHop
+    // publishes VIO_INPLACE_KEEP_FEATURES - the features whose local
+    // install by a related product MsiQueryFeatureState could PROVE -
+    // alongside the hop it derives (and refuses the hop when the keep
+    // data cannot be published, so this pair is read here as a unit:
+    // gate set, list proven-aligned; gate empty, list empty).  The
+    // product-global keep the hop bit used to carry alone would keep,
+    // on a rolled-back upgrade, the driver packages of features the
+    // removed product never installed - orphaning store packages
+    // nobody owns while the old product's rollback re-binds only what
+    // it owned.  Here, the proven features are mapped back onto the
+    // DRIVER rows through the same DriverInstallTable/FeatureComponents
+    // join the derivation walked: a driver row is kept on install
+    // rollback only when its component rides a feature the old
+    // product verifiably carried.  Unprovable in either direction is
+    // fail-closed: the refusal to guess is this action's standing
+    // posture (same as the gate read above, and for the same reason -
+    // an unreadable keep map must not quietly degrade every row into
+    // the field removal it exists to prevent).  In the OLD product's
+    // RemoveExistingProducts session the derivation never runs (empty
+    // list) and the mapping is skipped wholesale, exactly as the gate
+    // read leaves nothing to gate.
+    hr = WcaGetProperty(L"VIO_INPLACE_KEEP_FEATURES", &pwzKeepFeatures);
+    ExitOnFailure(hr, "failed to read the VIO_INPLACE_KEEP_FEATURES property");
+    WcaLog(LOGMSG_STANDARD, "VIO_INPLACE_KEEP_FEATURES = '%ws'.", pwzKeepFeatures);
+
+    if (pwzKeepFeatures && *pwzKeepFeatures != L'\0')
+    {
+        // Semicolon-delimited MSI feature identifiers - the characters
+        // cannot appear inside an identifier, so the split is
+        // unambiguous by construction.
+        const wchar_t* pwzCursor = pwzKeepFeatures;
+        while (*pwzCursor != L'\0')
+        {
+            const wchar_t* pwzSeparator = pwzCursor;
+            while (*pwzSeparator != L'\0' && *pwzSeparator != L';')
+            {
+                ++pwzSeparator;
+            }
+            keepFeatureSet.insert(std::wstring(pwzCursor, pwzSeparator - pwzCursor));
+            pwzCursor = (*pwzSeparator == L'\0') ? pwzSeparator : pwzSeparator + 1;
+        }
+    }
+
+    if (!keepFeatureSet.empty())
+    {
+        PMSIHANDLE hOwnershipView = NULL;
+        PMSIHANDLE hOwnershipRec = NULL;
+        hr = WcaOpenExecuteView(vcsDriverFeatureOwnershipQuery, &hOwnershipView);
+        ExitOnFailure(hr, "failed to open the driver feature ownership view");
+        while (S_OK == (hr = WcaFetchRecord(hOwnershipView, &hOwnershipRec)))
+        {
+            LPWSTR pwzOwnerComponent = NULL;
+            LPWSTR pwzOwnerFeature = NULL;
+            hr = WcaGetRecordFormattedString(hOwnershipRec, feqOwnerComponent, &pwzOwnerComponent);
+            if (FAILED(hr))
+            {
+                ExitOnFailure(hr, "failed to read the driver feature row's component");
+            }
+            hr = WcaGetRecordFormattedString(hOwnershipRec, feqOwnerFeature, &pwzOwnerFeature);
+            if (FAILED(hr))
+            {
+                ReleaseStr(pwzOwnerComponent);
+                ExitOnFailure(hr, "failed to read the driver feature row's feature");
+            }
+            if (keepFeatureSet.count(std::wstring(pwzOwnerFeature)) != 0)
+            {
+                keptComponents.insert(std::wstring(pwzOwnerComponent));
+            }
+            ReleaseStr(pwzOwnerComponent);
+            ReleaseStr(pwzOwnerFeature);
+        }
+        if (E_NOMOREITEMS != hr)
+        {
+            ExitOnFailure(hr, "failed while walking the driver feature ownership rows");
+        }
+        hr = S_OK;
+    }
+    WcaLog(LOGMSG_STANDARD, "Mapped %d driver component(s) onto the proven rollback-keep feature set.", (int)keptComponents.size());
 
     hr = WcaOpenExecuteView(vcsInstallDriverQuery, &hView);
     ExitOnFailure(hr, "failed to open view on DriverInstallTable table");
@@ -343,17 +677,26 @@ UINT __stdcall ProcessPackages(
             // devices mid-failure - the old product's RollbackUninstall
             // re-binds the old driver over the still-present devnodes,
             // leaving the machine on the old version with every
-            // per-connection setting intact. InstallDriverPackages shares
-            // this data but ignores the bit: the install path re-binds
-            // present devices in place, and there is nothing to keep.
-            // Fresh installs and upgrades from old, device-churning
-            // products keep today's rollback behavior (VIO_INPLACE_HOP
-            // empty, the bit clear).
+            // per-connection setting intact.  The bit is PER COMPONENT:
+            // it is set only when the hop gate is armed AND this row's
+            // component rides a feature the derivation PROVED the old
+            // product carried (the keptComponents map built above) - a
+            // row the old product's own rollback would never re-bind is
+            // rolled back the field way instead, so its staged package
+            // and devices do not survive as un-owned leftovers.
+            // InstallDriverPackages shares this data but ignores the
+            // bit: the install path re-binds present devices in place,
+            // and there is nothing to keep. Fresh installs and upgrades
+            // from old, device-churning products keep today's rollback
+            // behavior (gate empty, every bit clear).
+            bool bRollbackKeepComponent = bInPlaceHop &&
+                (keptComponents.count(std::wstring(pwzComponent)) != 0);
             int iInstallFlags = iFlags;
-            if (bInPlaceHop)
+            if (bRollbackKeepComponent)
             {
                 iInstallFlags |= KEEP_DEVICES_ON_UPGRADE;
             }
+            WcaLog(LOGMSG_STANDARD, "Keep devices on install rollback for '%ws' = '%ws'.", pwzComponent, bRollbackKeepComponent ? L"yes" : L"no");
 
             hr = WcaWriteIntegerToCaData(iInstallFlags, &pwzInstallCustomActionData);
             ExitOnFailure(hr, "failed to write flags to custom install action data.");
@@ -423,6 +766,7 @@ LExit:
     ReleaseStr(pwzShortcutPath);
     ReleaseStr(pwzUpgradingProductCode);
     ReleaseStr(pwzVioInPlaceHop);
+    ReleaseStr(pwzKeepFeatures);
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
     return WcaFinalize(er);
 }

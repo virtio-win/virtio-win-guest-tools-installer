@@ -2,6 +2,9 @@
 
 #include <string>
 #include <vector>
+#include <map>
+#include <set>
+#include <utility>
 
 #include <windows.h>
 #include <newdev.h>
@@ -41,16 +44,24 @@ const int REBOOT_AFTER_UNINSTALL = 2;
 // when Windows Installer removes this product on behalf of a major upgrade:
 // during RemoveExistingProducts the old product's uninstall session carries
 // UPGRADINGPRODUCTCODE, and only the immediate CA that builds the CA data
-// can read it (a deferred CA sees nothing but CustomActionData). It is also
-// OR'd into the *install* CustomActionData flags when the related product
-// being removed is itself in-place-capable (VIO_INPLACE_HOP, set by the
-// immediate DeriveInPlaceHop custom action when AppSearch found the
-// InPlaceCapable registry marker the related product left and
-// MsiQueryFeatureState proved that product installed its
-// FE_network_driver feature): that data
+// can read it (a deferred CA sees nothing but CustomActionData) - that
+// half is product-global by construction: the removal decision the old
+// session makes covers every package it carries. It is also
+// OR'd into the *install* CustomActionData flags, PER DRIVER ROW, when
+// the hop gate VIO_INPLACE_HOP is set (the immediate DeriveInPlaceHop
+// custom action derives it when AppSearch found the InPlaceCapable
+// registry marker the related product left) AND the row's component
+// rides a feature of VIO_INPLACE_KEEP_FEATURES - the per-feature
+// ownership set the same CA proved with MsiQueryFeatureState against
+// every removed ProductCode. The per-row scoping is the point: a
+// rolled-back upgrade must keep exactly the devices and packages the
+// old product verifiably owned (its own rollback re-binds those and
+// only those), and never strand, as un-owned leftovers, the drivers of
+// features the old product never installed. That data
 // is shared by InstallDriverPackages and its rollback twin RollbackInstall,
-// and the latter must keep the devices when a rolled-back upgrade would
-// otherwise delete them mid-failure. The bit is never authored in the
+// and the latter is the consumer the bit exists for: it must keep the
+// devices when a rolled-back upgrade would otherwise delete them
+// mid-failure. The bit is never authored in the
 // DriverInstallTable Flags column - the table carries only the reboot bits
 // above. The deferred UninstallPackages honors it by keeping the devices
 // and the driver store package instead of removing them; the deferred

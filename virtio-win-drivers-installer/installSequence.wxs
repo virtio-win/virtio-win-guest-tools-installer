@@ -30,7 +30,7 @@
                  VIO_INPLACE_HOP, which every consumer below reads: the
                  deferred restore pair
                  and its rollback twin (the sequence conditions here)
-                 and the immediate ProcessPackages keep-bit decision
+                 and the immediate ProcessPackages rollback-keep gate
                  (driverInstall.wxs, sequenced after InstallFiles):
                  AppSearch found the capability marker, FindRelated-
                  Products found related products to remove, and - the
@@ -38,7 +38,15 @@
                  each detected ProductCode for its FE_network_driver
                  feature state, so the in-place verdict additionally
                  proves the removed product actually installed the
-                 network stack. Authored in the execute sequence only:
+                 network stack. The same CA additionally proves,
+                 feature by feature, every driver feature this package
+                 installs and publishes the proven set as
+                 VIO_INPLACE_KEEP_FEATURES right before the hop (its
+                 failed publication refuses the hop); ProcessPackages
+                 reads that list to make the gate's per-row decision,
+                 so a driver row is kept on install rollback only when
+                 a removed product verifiably carried its feature.
+                 Authored in the execute sequence only:
                  every consumer runs there, and AppSearch/FindRelated-
                  Products re-run there even after a full-UI pass, so
                  the verdict is re-derived on the sequence that acts
