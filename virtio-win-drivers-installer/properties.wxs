@@ -218,7 +218,24 @@
              verdict is deliberately bypassed - explicit intent beats the
              leftover-guard - a missing backup is the benign miss, and
              the backup directory must still satisfy the security policy
-             (ConfigHook.cpp). Composable with VIO_CONFIG_HOOK_RESTORE to
+             (ConfigHook.cpp). One consume interaction to know: on a
+             session whose OVERRIDE capture failed once the script had
+             run (the override exited 0 without writing -Path, or
+             failed leaving nothing behind), any pre-existing backup
+             has been MOVED ASIDE to
+             [CommonAppDataFolder]Virtio-Win\netconfig-backup.json.previous
+             and kept there - a consume request on that session then
+             finds the canonical path empty (unless the failed
+             override left its own partial file there, which consume
+             applies as it always did) and reports the benign miss;
+             copying the .previous file back to the canonical path is
+             the operator's manual recovery step.  The one capture
+             failure that does NOT move anything aside is a failure
+             of the move-aside step itself: the capture fails loudly
+             before the script runs, the backup STAYS at the canonical
+             path, and a consume request applies it as before - the
+             failure log names both paths and that outcome.  Composable
+             with VIO_CONFIG_HOOK_RESTORE to
              a fully customer-controlled import hook:
              VIO_CONFIG_HOOK_CONSUME=1 with
              VIO_CONFIG_HOOK_RESTORE=C:\path\tool.ps1 runs the named

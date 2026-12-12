@@ -1708,7 +1708,10 @@ UINT __stdcall ConfigHookCapture(
     //     can stop the removal; under the ignore policy the upgrade
     //     continues with the restore unarmed and the moved-aside file
     //     left alone (explicit VIO_CONFIG_HOOK_CONSUME remains the
-    //     operator's own path).
+    //     operator's own path; the interaction that guideline has
+    //     with the moved-aside recovery copy - and the one capture
+    //     failure that moves nothing - is documented with the
+    //     property in properties.wxs).
     if (ConfigHookFileExists(pszJsonPath))
     {
         if (bOverrideExport)
