@@ -31,6 +31,7 @@
 #include "stdafx.h"
 #include "ConfigHookResourceIds.h"
 #include <aclapi.h>
+#include <bcrypt.h>
 
 // A thin launcher: this custom action never inspects the network
 // configuration - it extracts the embedded capture/restore script (or takes
@@ -60,6 +61,25 @@ static const DWORD CONFIG_HOOK_SCRIPT_TIMEOUT_MS = 300 * 1000;
 // .capture.log / .restore.log file next to the backup JSON for post-mortem.
 static const size_t CONFIG_HOOK_TRANSCRIPT_TAIL_CHARS = 4096;
 static const DWORD CONFIG_HOOK_TRANSCRIPT_MAX_BYTES = 256 * 1024;
+
+// The per-pass transcript rotation bound.  When the requested transcript
+// name is still held by another process (a surviving background worker of
+// an earlier pass - the launcher hands the spawned script an inheritable
+// write handle and deliberately lets a background child outlive a
+// successful hook), the colliding pass rotates to '<primary>.<n>' names
+// instead of failing before its script runs.  A whole upgrade playback
+// can trigger at most three restore-side invocations (the deferred
+// restore and the two rollback twins); eight names are more than any
+// real playback can consume and keep exceptional debris finite.
+static const DWORD CONFIG_HOOK_TRANSCRIPT_ROTATION_ATTEMPTS = 8;
+
+// The capture-freshness gate's backward slack, in 100 ns ticks: file
+// systems with coarse (2 s, FAT-family) write-time resolution can stamp
+// a legitimately fresh write slightly below the moment the capture
+// process started.  The gate separates a write made by THIS run from
+// one left standing by an earlier run - minutes or more apart by
+// construction - so two seconds of slack cost it nothing.
+static const ULONGLONG CONFIG_HOOK_FRESHNESS_SLACK_100NS = 2ull * 1000 * 1000 * 10;
 
 // The embedded-script resource ids live in ConfigHookResourceIds.h, shared
 // with ConfigHook.rc so the .rc and the FindResourceW lookup can never
@@ -107,20 +127,16 @@ static const DWORD CONFIG_HOOK_FOREIGN_WRITE_MASK =
     FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_ADD_SUBDIRECTORY |
     FILE_DELETE_CHILD | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
 
-static HRESULT BuildHookDirectorySecurity(PSID* ppSystemSid, PSID* ppAdminsSid, PACL* ppDacl)
+static HRESULT BuildHookPrincipalSids(PSID* ppSystemSid, PSID* ppAdminsSid)
 {
-    // The one canonical descriptor set the backup directory is created
-    // with, repaired to, and verified against: full control for SYSTEM
-    // and the Administrators group, inheritable by the backup files, no
-    // other principal.  Built programmatically (rather than parsed from
-    // an SDDL string) so the SID authorities come from the SDK
-    // constants, and so the very same SIDs serve the owner check at
-    // verify time.
+    // The two principals the hook's whole security policy trusts: the
+    // LocalSystem account and the BUILTIN\Administrators group.  Built
+    // programmatically (rather than parsed from an SDDL string) so the
+    // SID authorities come from the SDK constants, and so the very same
+    // SIDs serve every DACL build and every owner check.
     HRESULT hr = S_OK;
     PSID pSystemSid = NULL;
     PSID pAdminsSid = NULL;
-    PACL pDacl = NULL;
-    EXPLICIT_ACCESSW ea[2] = {};
 
     static const SID_IDENTIFIER_AUTHORITY s_ntAuthority = SECURITY_NT_AUTHORITY;
 
@@ -135,6 +151,42 @@ static HRESULT BuildHookDirectorySecurity(PSID* ppSystemSid, PSID* ppAdminsSid, 
     {
         ExitOnWin32Error(GetLastError(), hr, "failed to build the Administrators SID");
     }
+
+    *ppSystemSid = pSystemSid;
+    *ppAdminsSid = pAdminsSid;
+    pSystemSid = NULL;
+    pAdminsSid = NULL;
+
+LExit:
+    if (FAILED(hr))
+    {
+        if (pSystemSid != NULL)
+        {
+            FreeSid(pSystemSid);
+        }
+        if (pAdminsSid != NULL)
+        {
+            FreeSid(pAdminsSid);
+        }
+    }
+    return hr;
+}
+
+static HRESULT BuildHookDirectorySecurity(PSID* ppSystemSid, PSID* ppAdminsSid, PACL* ppDacl)
+{
+    // The one canonical descriptor set the backup directory is created
+    // with, repaired to, and verified against: full control for SYSTEM
+    // and the Administrators group, inheritable by the backup files, no
+    // other principal - the same SIDs then serve the owner check at
+    // verify time.
+    HRESULT hr = S_OK;
+    PSID pSystemSid = NULL;
+    PSID pAdminsSid = NULL;
+    PACL pDacl = NULL;
+    EXPLICIT_ACCESSW ea[2] = {};
+
+    hr = BuildHookPrincipalSids(&pSystemSid, &pAdminsSid);
+    ExitOnFailure(hr, "failed to build the hook's trusted principals");
 
     ea[0].grfAccessPermissions = GENERIC_ALL;
     ea[0].grfAccessMode = SET_ACCESS;
@@ -175,6 +227,105 @@ LExit:
         {
             FreeSid(pAdminsSid);
         }
+    }
+    return hr;
+}
+
+static HRESULT BuildHookFileDacl(PSID pSystemSid, PSID pAdminsSid, PACL* ppDacl)
+{
+    // The DACL of the extracted script file: full control for SYSTEM
+    // and Administrators ONLY, no ACE that any other principal could
+    // inherit or carry.  The same house pattern as
+    // BuildHookDirectorySecurity, with NO_INHERITANCE ACEs - a file has
+    // no children - because the file that is about to run as SYSTEM
+    // must be invisible to every other principal even inside a temp
+    // directory (C:\Windows\Temp) whose own DACL grants standard users
+    // file-creation rights.
+    HRESULT hr = S_OK;
+    PACL pDacl = NULL;
+    EXPLICIT_ACCESSW ea[2] = {};
+
+    ea[0].grfAccessPermissions = GENERIC_ALL;
+    ea[0].grfAccessMode = SET_ACCESS;
+    ea[0].grfInheritance = NO_INHERITANCE;
+    ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[0].Trustee.ptstrName = (LPWSTR)pSystemSid;
+    ea[1].grfAccessPermissions = GENERIC_ALL;
+    ea[1].grfAccessMode = SET_ACCESS;
+    ea[1].grfInheritance = NO_INHERITANCE;
+    ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[1].Trustee.ptstrName = (LPWSTR)pAdminsSid;
+
+    {
+        DWORD er = SetEntriesInAclW(ARRAYSIZE(ea), ea, NULL, &pDacl);
+        if (er != ERROR_SUCCESS)
+        {
+            hr = HRESULT_FROM_WIN32(er);
+            ExitOnFailure(hr, "failed to build the script file DACL");
+        }
+    }
+
+    *ppDacl = pDacl;
+
+LExit:
+    if (FAILED(hr) && pDacl != NULL)
+    {
+        LocalFree(pDacl);
+    }
+    return hr;
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 over one memory block (CNG)
+// ---------------------------------------------------------------------------
+
+static HRESULT HashBytesSha256(LPCVOID pvData, DWORD cbData, BYTE rgbDigest[32])
+{
+    // A checked digest of one memory block, used by the extraction to
+    // verify the bytes read back from the temp script file against the
+    // embedded resource bytes they came from.  CNG (bcrypt) is the
+    // supported hash API on every guest this package installs.  Every
+    // call is checked: a verify step that cannot fail verifies nothing.
+    HRESULT hr = S_OK;
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0);
+    if (!BCRYPT_SUCCESS(st))
+    {
+        hr = E_FAIL;
+        LogReport(hr, L"opening the SHA-256 algorithm provider failed (NTSTATUS 0x%08x)", (ULONG)st);
+        ExitFunction();
+    }
+    st = BCryptCreateHash(hAlg, &hHash, NULL, 0, NULL, 0, 0);
+    if (!BCRYPT_SUCCESS(st))
+    {
+        hr = E_FAIL;
+        LogReport(hr, L"creating the SHA-256 hash object failed (NTSTATUS 0x%08x)", (ULONG)st);
+        ExitFunction();
+    }
+    st = BCryptHashData(hHash, (PUCHAR)pvData, cbData, 0);
+    if (!BCRYPT_SUCCESS(st))
+    {
+        hr = E_FAIL;
+        LogReport(hr, L"hashing %u byte(s) failed (NTSTATUS 0x%08x)", cbData, (ULONG)st);
+        ExitFunction();
+    }
+    st = BCryptFinishHash(hHash, rgbDigest, 32, 0);
+    if (!BCRYPT_SUCCESS(st))
+    {
+        hr = E_FAIL;
+        LogReport(hr, L"finishing the SHA-256 hash failed (NTSTATUS 0x%08x)", (ULONG)st);
+        ExitFunction();
+    }
+
+LExit:
+    if (hHash != NULL)
+    {
+        BCryptDestroyHash(hHash);
+    }
+    if (hAlg != NULL)
+    {
+        BCryptCloseAlgorithmProvider(hAlg, 0);
     }
     return hr;
 }
@@ -443,15 +594,42 @@ LExit:
     return hr;
 }
 
-static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath)
+static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath, HANDLE* phScriptFile)
 {
     // Extracts one RCDATA script resource (ConfigHook.rc) into a uniquely
     // named temp file owned by this action's execution context
     // (the impersonated user for the immediate capture, SYSTEM for the
     // deferred restore) and carrying the .ps1 extension PowerShell's
-    // -File switch demands (see below).  The caller deletes the file
-    // after the invoked script has exited - the executed copy must never
-    // be a lingering product file.
+    // -File switch demands (see below).
+    //
+    // The file's whole lifecycle is hardened, because the temp directory
+    // it must live in is not trusted: the supported interactive-elevated
+    // flow extracts to the installing administrator's profile temp
+    // (hermetic - no BUILTIN\Users ACE), but a pure-service launch with
+    // no user TEMP environment falls back to C:\Windows\Temp, where a
+    // standard user CAN create files.  Therefore:
+    //   - EXCLUSIVE creation (CREATE_NEW): a path that already exists is
+    //     never opened - a pre-created file at the derived name is a
+    //     loud launch failure, never executed content.  (A pre-creator
+    //     can block one launch this way, but no principal can ever have
+    //     its own bytes run as SYSTEM through this window.)
+    //   - an explicit SYSTEM/Administrators-only DACL, protected against
+    //     inheritance, at creation (the backup directory's house policy,
+    //     BuildHookFileDacl) - even in a standard-user-creatable
+    //     directory, no other principal can read, write or delete the
+    //     file.
+    //   - the bytes are flushed, then SHA-256-verified against the
+    //     in-memory resource bytes; any divergence is a loud abort.
+    //   - the write/verify handle is closed and the file is REOPENED
+    //     READ-ONLY; that read pin is returned OPEN and is held by the
+    //     caller across the entire execution window (the spawn, the
+    //     wall-clock wait, the cleanup): while pinned with
+    //     FILE_SHARE_READ only, no process - including another elevated
+    //     one - can open the file for writing, deleting or renaming,
+    //     and the spawned PowerShell can read it (a handle still
+    //     holding GENERIC_WRITE would block PowerShell's own open -
+    //     sharing is checked in both directions).  The caller closes
+    //     the pin immediately before the delete-after-run cleanup.
     HRESULT hr = S_OK;
     HMODULE hModule = NULL;
     HRSRC hResource = NULL;
@@ -463,6 +641,14 @@ static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath)
     wchar_t wzTempBase[MAX_PATH + 20] = {};
     wchar_t wzTempFile[MAX_PATH + 20] = {};
     HANDLE hFile = INVALID_HANDLE_VALUE;
+    PSID pSystemSid = NULL;
+    PSID pAdminsSid = NULL;
+    PACL pDacl = NULL;
+    PSECURITY_DESCRIPTOR pSd = NULL;
+    SECURITY_ATTRIBUTES sa = {};
+    LPBYTE pbReadback = NULL;
+    BYTE rgbExpected[32] = {};
+    BYTE rgbActual[32] = {};
 
     // The module handle from an address inside THIS DLL: the Binary table
     // streams custom-action DLLs to a service-owned temp file with an
@@ -519,10 +705,51 @@ static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath)
         StringCchCatW(wzTempFile, ARRAYSIZE(wzTempFile), L".ps1");
     }
 
-    hFile = CreateFileW(wzTempFile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+    // The creation-time security descriptor: the SYSTEM/Administrators
+    // DACL, protected against inheritance - the file never carries, not
+    // even transiently, whatever the temp directory would propagate.
+    hr = BuildHookPrincipalSids(&pSystemSid, &pAdminsSid);
+    ExitOnFailure(hr, "failed to build the hook's trusted principals");
+    hr = BuildHookFileDacl(pSystemSid, pAdminsSid, &pDacl);
+    ExitOnFailure(hr, "failed to build the script file DACL");
+    pSd = (PSECURITY_DESCRIPTOR)LocalAlloc(LPTR, SECURITY_DESCRIPTOR_MIN_LENGTH);
+    ExitOnNull(pSd, hr, E_OUTOFMEMORY, "failed to allocate the script file security descriptor");
+    if (!InitializeSecurityDescriptor(pSd, SECURITY_DESCRIPTOR_REVISION))
+    {
+        ExitOnWin32Error(GetLastError(), hr, "failed to initialize the script file security descriptor");
+    }
+    if (!SetSecurityDescriptorDacl(pSd, TRUE, pDacl, FALSE))
+    {
+        ExitOnWin32Error(GetLastError(), hr, "failed to set the script file DACL");
+    }
+    if (!SetSecurityDescriptorControl(pSd, SE_DACL_PROTECTED, SE_DACL_PROTECTED))
+    {
+        ExitOnWin32Error(GetLastError(), hr, "failed to protect the script file DACL against inheritance");
+    }
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = pSd;
+
+    // CREATE_NEW: an existing path is never opened.  The unique base was
+    // reserved microseconds ago, so a real collision means another
+    // principal created the .ps1 name between the GetTempFileNameW call
+    // and this line - precisely the pre-publication that must abort the
+    // launch instead of executing whatever the other principal put
+    // there.  The share mode FILE_SHARE_READ during the write phase
+    // already refuses concurrent writers; the pin the caller receives
+    // is the READ-ONLY reopen below (a write-access handle cannot be
+    // held across the spawn - see the reopen comment).
+    hFile = CreateFileW(wzTempFile, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
+        CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, NULL);
     if (hFile == INVALID_HANDLE_VALUE)
     {
-        ExitOnWin32Error(GetLastError(), hr, "failed to open the temp script file for writing");
+        DWORD er = GetLastError();
+        if (er == ERROR_FILE_EXISTS)
+        {
+            hr = HRESULT_FROM_WIN32(er);
+            LogReport(hr, L"a file already exists at the extracted script path '%s' - its name was reserved just now, so another principal created it there; executing anything found at a path this launcher did not exclusively create is forbidden and the launch is aborted", wzTempFile);
+            ExitFunction();
+        }
+        ExitOnWin32Error(er, hr, "failed to create the temp script file exclusively");
     }
     // The real script file exists now - GetTempFileNameW's zero-byte
     // .tmp placeholder is redundant and is removed while the unique base
@@ -539,23 +766,120 @@ static HRESULT ExtractResourceToTemp(WORD wResourceId, LPWSTR* ppszTempPath)
         hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
         ExitOnFailure(hr, "failed to write the entire temp script file (short write)");
     }
+
+    // The bytes that will run as SYSTEM must be THE embedded bytes.  The
+    // flush commits the write, then the read-back is hashed and compared
+    // against a hash of the in-memory resource: a disk-level alteration
+    // (filter-driver mangling, a short write hidden by caching, a torn
+    // sector) is caught here, before the spawn, instead of being
+    // executed.
+    if (!FlushFileBuffers(hFile))
+    {
+        ExitOnWin32Error(GetLastError(), hr, "failed to flush the temp script file to disk");
+    }
+    hr = HashBytesSha256(pvData, cbData, rgbExpected);
+    ExitOnFailure(hr, "failed to hash the embedded script resource bytes");
+    {
+        LARGE_INTEGER liZero = {};
+        DWORD cbReadBack = 0;
+        if (!SetFilePointerEx(hFile, liZero, NULL, FILE_BEGIN))
+        {
+            ExitOnWin32Error(GetLastError(), hr, "failed to rewind the temp script file for the integrity read-back");
+        }
+        pbReadback = (LPBYTE)LocalAlloc(LPTR, cbData);
+        ExitOnNull(pbReadback, hr, E_OUTOFMEMORY, "failed to allocate the script read-back buffer");
+        if (!ReadFile(hFile, pbReadback, cbData, &cbReadBack, NULL))
+        {
+            ExitOnWin32Error(GetLastError(), hr, "failed to read the temp script file back for verification");
+        }
+        if (cbReadBack != cbData)
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+            LogReport(hr, L"the temp script file '%s' read back as %u byte(s) where %u were written - it is not the extracted script", wzTempFile, cbReadBack, cbData);
+            ExitFunction();
+        }
+        hr = HashBytesSha256(pbReadback, cbReadBack, rgbActual);
+        ExitOnFailure(hr, "failed to hash the bytes read back from the temp script file");
+        if (memcmp(rgbExpected, rgbActual, sizeof(rgbExpected)) != 0)
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_DATA_CHECKSUM_ERROR);
+            LogReport(hr, L"the temp script file '%s' does not SHA-256-match the embedded script resource (id %u) - the bytes on disk are not the bytes that were extracted, and they are not executed", wzTempFile, (DWORD)wResourceId);
+            ExitFunction();
+        }
+    }
+
+    // The pin transitions to READ-ONLY before the script can be
+    // spawned.  Windows sharing is checked in BOTH directions: a new
+    // open succeeds only when the existing handle's SHARE MODE permits
+    // the newcomer's requested access AND the newcomer's share mode
+    // permits the existing handle's GRANTED ACCESS - and PowerShell's
+    // -File reader opens the script WITHOUT FILE_SHARE_WRITE, so a pin
+    // still holding GENERIC_WRITE blocks the spawn itself (proven live
+    // in the r32 build round: ERROR_SHARING_VIOLATION, CommandNotFound,
+    // capture exit 1, upgrade 1603 on every built-in launch).  Closing
+    // the write/verify handle and reopening READ-ONLY keeps the
+    // security property whole - while held with FILE_SHARE_READ only,
+    // no process can open the executed copy for writing, deletion or
+    // renaming - and lets the spawned PowerShell read it.  The
+    // microsecond transition window is closed by the EXCLUSIVE creation
+    // above: an impostor file cannot pre-exist, and reopening fails
+    // loudly on any holder that appeared in it.
+    CloseHandle(hFile);
+    hFile = INVALID_HANDLE_VALUE;
+    hFile = CreateFileW(wzTempFile, GENERIC_READ, FILE_SHARE_READ, NULL,
+        OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, NULL);
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        ExitOnWin32Error(GetLastError(), hr, "failed to reopen the temp script file as the read-only pin");
+    }
+
     hr = StrAllocString(ppszTempPath, wzTempFile, 0);
     ExitOnFailure(hr, "failed to copy the temp script path");
 
+    // The READ-ONLY pin transfers to the caller OPEN: RunConfigScript
+    // keeps it until the script has exited and closes it immediately
+    // before the delete-after-run cleanup.
+    *phScriptFile = hFile;
+    hFile = INVALID_HANDLE_VALUE;
+
     LogReport(S_OK, L"the built-in script resource (id %u) was extracted to '%s' (%u byte(s))",
         (DWORD)wResourceId, wzTempFile, cbData);
+    LogReport(S_OK, L"the extracted script was created exclusively with a SYSTEM/Administrators-only DACL, flushed and SHA-256-verified against the embedded resource bytes; the executed copy stays pinned read-only (no writes, deletes or renames) until the script run has completed");
 
 LExit:
     if (hFile != INVALID_HANDLE_VALUE)
     {
+        // Only the failure paths reach here with an open handle (success
+        // transferred it to the caller above).
         CloseHandle(hFile);
+    }
+    if (pbReadback != NULL)
+    {
+        LocalFree(pbReadback);
+    }
+    if (pSd != NULL)
+    {
+        LocalFree(pSd);
+    }
+    if (pDacl != NULL)
+    {
+        LocalFree(pDacl);
+    }
+    if (pSystemSid != NULL)
+    {
+        FreeSid(pSystemSid);
+    }
+    if (pAdminsSid != NULL)
+    {
+        FreeSid(pAdminsSid);
     }
     // GetTempFileNameW has created the zero-byte placeholder on disk (and
     // the derived .ps1 file once writing started); a failed extraction
     // must not litter the temp directory. On success the .ps1 file
-    // belongs to the caller (RunConfigScript deletes it after the invoked
-    // script exits) and the placeholder is already gone. Re-deleting an
-    // already-removed file is a harmless no-op.
+    // belongs to the caller (RunConfigScript closes the pin and deletes
+    // the file after the invoked script exits) and the placeholder is
+    // already gone. Re-deleting an already-removed file is a harmless
+    // no-op.
     if (FAILED(hr))
     {
         if (wzTempFile[0] != L'\0')
@@ -649,9 +973,16 @@ static void ReadScriptTranscript(LPCWSTR pszLogPath, std::wstring& wsOutput)
     // and keeps its tail.  Windows PowerShell 5.1 writes redirected
     // output in the OEM code page of the host, so that is the decoding
     // used here (the shipped scripts are pure ASCII; only echoed adapter
-    // names can be localized).  This never fails the action: when the
-    // transcript cannot be read back, the placeholder says so and the
-    // outcome itself is carried by the exit code.
+    // names can be localized).
+    //
+    // This never fails the action and never changes the script's exit
+    // verdict - but it is also HONEST about its own failure modes:
+    // "the script produced no output" is reported only after the
+    // transcript's emptiness is CONFIRMED (the size query succeeded and
+    // read zero bytes).  A transcript that cannot be opened, sized,
+    // read or decoded says exactly that instead - never a "no output"
+    // verdict that hides the very diagnostic which would have explained
+    // the script's exit code.
     wsOutput.clear();
     HANDLE hFile = CreateFileW(pszLogPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -662,7 +993,19 @@ static void ReadScriptTranscript(LPCWSTR pszLogPath, std::wstring& wsOutput)
     }
 
     LARGE_INTEGER liSize = {};
-    if (GetFileSizeEx(hFile, &liSize) && liSize.QuadPart > 0)
+    if (!GetFileSizeEx(hFile, &liSize))
+    {
+        CloseHandle(hFile);
+        wsOutput = L"(the transcript size could not be queried - its content was not read)";
+        return;
+    }
+    if (liSize.QuadPart <= 0)
+    {
+        CloseHandle(hFile);
+        wsOutput = L"(the script produced no output)";
+        return;
+    }
+
     {
         DWORD cbToRead = (liSize.QuadPart > (LONGLONG)CONFIG_HOOK_TRANSCRIPT_MAX_BYTES)
                        ? CONFIG_HOOK_TRANSCRIPT_MAX_BYTES
@@ -684,26 +1027,40 @@ static void ReadScriptTranscript(LPCWSTR pszLogPath, std::wstring& wsOutput)
         }
         std::string szBuffer(cbToRead, '\0');
         DWORD cbRead = 0;
-        if (ReadFile(hFile, &szBuffer[0], cbToRead, &cbRead, NULL) && cbRead > 0)
+        if (!ReadFile(hFile, &szBuffer[0], cbToRead, &cbRead, NULL))
         {
-            int cchNeeded = MultiByteToWideChar(CP_OEMCP, 0, szBuffer.data(), cbRead, NULL, 0);
-            if (cchNeeded > 0)
-            {
-                std::wstring wsDecoded(cchNeeded, L'\0');
-                if (MultiByteToWideChar(CP_OEMCP, 0, szBuffer.data(), cbRead, &wsDecoded[0], cchNeeded) > 0)
-                {
-                    wsOutput += wsDecoded;
-                }
-            }
+            CloseHandle(hFile);
+            wsOutput = L"(the transcript's content could not be read back)";
+            return;
         }
+        if (cbRead == 0)
+        {
+            // The file sized itself nonzero yet read as empty (shrunk by
+            // another holder between the two calls): its content is
+            // UNREADABLE, not absent - never reported as "no output".
+            CloseHandle(hFile);
+            wsOutput = L"(the transcript was empty when its content was read, although its size claimed otherwise)";
+            return;
+        }
+        int cchNeeded = MultiByteToWideChar(CP_OEMCP, 0, szBuffer.data(), cbRead, NULL, 0);
+        if (cchNeeded <= 0)
+        {
+            CloseHandle(hFile);
+            wsOutput = L"(the transcript's content could not be decoded from the OEM code page)";
+            return;
+        }
+        std::wstring wsDecoded(cchNeeded, L'\0');
+        if (MultiByteToWideChar(CP_OEMCP, 0, szBuffer.data(), cbRead, &wsDecoded[0], cchNeeded) <= 0)
+        {
+            CloseHandle(hFile);
+            wsOutput = L"(the transcript's content could not be decoded from the OEM code page)";
+            return;
+        }
+        wsOutput += wsDecoded;
     }
     CloseHandle(hFile);
 
-    if (wsOutput.empty())
-    {
-        wsOutput = L"(the script produced no output)";
-    }
-    else if (wsOutput.size() > CONFIG_HOOK_TRANSCRIPT_TAIL_CHARS)
+    if (wsOutput.size() > CONFIG_HOOK_TRANSCRIPT_TAIL_CHARS)
     {
         wsOutput = L"...(the output is truncated - the full transcript is in the file)\n"
                  + wsOutput.substr(wsOutput.size() - CONFIG_HOOK_TRANSCRIPT_TAIL_CHARS);
@@ -795,7 +1152,9 @@ static HRESULT RunConfigScript(
     // pszJsonPath is the -Path argument and the location of the transcript
     // (<json><suffix>); pszOverrideScript names the customer's replacement
     // script when set, otherwise the RCDATA-embedded built-in script runs
-    // from a temp file.  bAllowDirRepair carries the backup-directory
+    // from a temp file exclusively created, DACL-hardened, byte-verified
+    // and pinned by an OPEN READ-ONLY handle (hScriptFile) for the whole
+    // execution window - see ExtractResourceToTemp.  bAllowDirRepair carries the backup-directory
     // security policy to the directory step: TRUE on the capture side
     // (create-hardened / verify / repair), FALSE everywhere the script
     // APPLIES a backup (verify only, never repair-and-apply - see
@@ -809,6 +1168,7 @@ static HRESULT RunConfigScript(
     LPWSTR pszLogPath = NULL;
     LPWSTR pszCmdLine = NULL;
     BOOL bDeleteScript = FALSE;
+    HANDLE hScriptFile = NULL;
     HANDLE hTranscript = INVALID_HANDLE_VALUE;
     HANDLE hJob = NULL;
     PROCESS_INFORMATION pi = {};
@@ -821,6 +1181,14 @@ static HRESULT RunConfigScript(
     std::wstring wsOutput;
     DWORD dwExitCode = ERROR_SUCCESS;
     BOOL bTimedOut = FALSE;
+    // The transcript-create error codes, captured fresh after each
+    // CreateFileW attempt (the primary name's own error and the latest
+    // attempt's), and the last rotated path an attempt was made
+    // against (declared with the locals: a mid-function initialization
+    // after an Exit* jump earns C4533).
+    DWORD erTranscriptCreate = ERROR_SUCCESS;
+    DWORD erPrimaryTranscriptCreate = ERROR_SUCCESS;
+    LPWSTR pszLastTranscriptAttempt = NULL;
 
     if (pszJsonPath == NULL || *pszJsonPath == 0)
     {
@@ -858,7 +1226,7 @@ static HRESULT RunConfigScript(
     }
     else
     {
-        hr = ExtractResourceToTemp(wResourceId, &pszScriptPath);
+        hr = ExtractResourceToTemp(wResourceId, &pszScriptPath, &hScriptFile);
         ExitOnFailure(hr, "failed to extract the built-in configuration script");
         bDeleteScript = TRUE;
     }
@@ -869,15 +1237,20 @@ static HRESULT RunConfigScript(
     // machine, unlike the MSI log.  The directory step also enforces the
     // backup-directory security policy (Create-hardened / verify, with
     // the repair right owned by the capture).
-    // The ONE overwrite caveat: the shared ".restore.log" suffix means
-    // that in a rollback where BOTH twin passes run, the on-disk
-    // transcript after the machine settles belongs to the LAST pass
-    // (CREATE_ALWAYS) - the first pass's per-item detail survives only
-    // in its MSI-log tail mirror above.  The passes stay distinguishable
-    // in the MSI log: the engine's CustomActionSchedule lines name the
-    // distinct action Ids (CA_ConfigHookRollbackRestore,
-    // CA_ConfigHookRollbackRestoreLate); the shared entry point cannot
-    // name itself differently at runtime.
+    // Each invocation owns a transcript path of its own: the primary
+    // '<backup><suffix>' name first, and when that name is still held
+    // open for writing by a surviving background worker of an earlier
+    // pass (the inheritable write handle handed to the child makes that
+    // possible; a rollback that reaches both twins, or the restore plus
+    // a twin, can collide) a rotated '<primary>.<n>' name instead.
+    // Before this rotation a holder would fail the colliding pass
+    // BEFORE its script ran: the late rollback pass - the one that
+    // exists to re-apply the configuration after the deeper rollback
+    // work - could have been silenced for a whole playback by a handle
+    // left behind by an earlier pass.  A clean run keeps the primary
+    // name for every pass sequentially; a rotated '<primary>.N' file on
+    // disk is the visible evidence that a worker outlived an earlier
+    // pass, and each pass's own path is named in its log lines above.
     hr = EnsureSecureBackupDirectory(pszJsonPath, bAllowDirRepair);
     ExitOnFailure(hr, "the backup directory could not be created or does not satisfy the security policy");
     hr = StrAllocFormatted(&pszLogPath, L"%s%s", pszJsonPath, pszLogSuffix);
@@ -920,9 +1293,64 @@ static HRESULT RunConfigScript(
     sa.nLength = sizeof(SECURITY_ATTRIBUTES);
     sa.bInheritHandle = TRUE;
     hTranscript = CreateFileW(pszLogPath, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    erTranscriptCreate = GetLastError();
+    erPrimaryTranscriptCreate = erTranscriptCreate;
+    if (hTranscript == INVALID_HANDLE_VALUE && erTranscriptCreate == ERROR_SHARING_VIOLATION)
+    {
+        // The primary transcript name is pinned by another holder (see
+        // the comment at the transcript-path composition).  Try the
+        // rotated names in order; only sharing violations keep the
+        // rotation going - any other failure on a rotated name is a
+        // genuine creation error and takes the failure path below with
+        // its own captured error code (never a GetLastError() read
+        // after intervening cleanup calls).  Each attempted rotated
+        // name is recorded so the failure report can name exactly
+        // which paths were tried and under which errors.
+        for (DWORD iRotation = 1;
+             iRotation <= CONFIG_HOOK_TRANSCRIPT_ROTATION_ATTEMPTS && hTranscript == INVALID_HANDLE_VALUE;
+             ++iRotation)
+        {
+            LPWSTR pszRotatedPath = NULL;
+            hr = StrAllocFormatted(&pszRotatedPath, L"%s.%u", pszLogPath, iRotation);
+            if (FAILED(hr))
+            {
+                ExitOnFailure(hr, "failed to compose the rotated transcript path");
+            }
+            hTranscript = CreateFileW(pszRotatedPath, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            erTranscriptCreate = GetLastError();
+            if (hTranscript != INVALID_HANDLE_VALUE)
+            {
+                LogReport(S_OK, L"the transcript file '%s' is still held open by another process (a surviving worker of an earlier pass) - this pass writes its transcript to '%s' instead", pszLogPath, pszRotatedPath);
+                ReleaseStr(pszLogPath);
+                pszLogPath = pszRotatedPath;
+                pszRotatedPath = NULL;
+                break;
+            }
+            // Ownership of the failed attempt's path string moves to
+            // the last-attempt record (released once at LExit); the
+            // loop-local pointer is retired to NULL so no double
+            // release is possible and no allocation happens here.
+            ReleaseStr(pszLastTranscriptAttempt);
+            pszLastTranscriptAttempt = pszRotatedPath;
+            pszRotatedPath = NULL;
+            if (erTranscriptCreate != ERROR_SHARING_VIOLATION)
+            {
+                break;
+            }
+        }
+    }
     if (hTranscript == INVALID_HANDLE_VALUE)
     {
-        ExitOnWin32Error(GetLastError(), hr, "failed to create the transcript file");
+        hr = HRESULT_FROM_WIN32(erTranscriptCreate);
+        if (pszLastTranscriptAttempt != NULL)
+        {
+            LogReport(hr, L"failed to create the transcript file: '%s' (error %u) could not be opened and the rotated names through '%s' failed as well (last error %u) - the script's output cannot be captured, the run is not started", pszLogPath, erPrimaryTranscriptCreate, pszLastTranscriptAttempt, erTranscriptCreate);
+        }
+        else
+        {
+            LogReport(hr, L"failed to create the transcript file '%s' (error %u) - the script's output cannot be captured, the run is not started", pszLogPath, erTranscriptCreate);
+        }
+        ExitFunction();
     }
 
     si.cb = sizeof(si);
@@ -1037,6 +1465,18 @@ LExit:
     {
         CloseHandle(hTranscript);
     }
+    if (hScriptFile != NULL)
+    {
+        // The read-only pin of the extracted script closes IMMEDIATELY
+        // before the delete-after-run cleanup, in this order and no
+        // other: for the whole execution window - the spawn, the
+        // wall-clock wait, the post-run transcript read - no other
+        // process could open the executed copy for writing, deleting
+        // or renaming while it was live; from this line on, the normal
+        // delete below is the file's only remaining fate.
+        CloseHandle(hScriptFile);
+        hScriptFile = NULL;
+    }
     if (bDeleteScript && pszScriptPath != NULL)
     {
         // The executed copy existed only for this invocation - the
@@ -1046,6 +1486,7 @@ LExit:
     }
     ReleaseStr(pszScriptPath);
     ReleaseStr(pszLogPath);
+    ReleaseStr(pszLastTranscriptAttempt);
     ReleaseStr(pszCmdLine);
     return hr;
 }
@@ -1120,6 +1561,13 @@ UINT __stdcall ConfigHookCapture(
     LPWSTR pszProgramData = NULL;
     LPWSTR pszJsonPath = NULL;
     LPWSTR pszOverride = NULL;
+    // Declared with the locals (a mid-function initialization after an
+    // Exit* jump earns C4533): whether this run drives an override
+    // export script, and the moment the capture child is about to be
+    // spawned - the freshness gate at the arming step compares the
+    // produced backup's write time against it.
+    BOOL bOverrideExport = FALSE;
+    FILETIME ftCaptureStart = {};
 
     hr = WcaInitialize(hInstall, "ConfigHookCapture");
     ExitOnFailure(hr, "Failed to initialize ConfigHookCapture");
@@ -1158,13 +1606,19 @@ UINT __stdcall ConfigHookCapture(
 
     LogReport(S_OK, L"capturing the network configuration into '%s' before the old product is removed", pszJsonPath);
 
-    // -AllowEmpty rides along ONLY with the built-in export: a
-    // NIC-less machine (a tools-only install) is a clean empty capture,
-    // never a failed one.  The capture writes the file, so a missing
-    // backup is NOT tolerated on this side.
+    // The moment the capture child is about to be spawned: the
+    // freshness gate below proves, for an OVERRIDE capture, that the
+    // backup file it finds was WRITTEN BY THIS RUN and not left standing
+    // by an earlier session.  (Also the -AllowEmpty input: the switch
+    // rides along ONLY with the built-in export - a NIC-less machine is
+    // a clean empty capture, never a failed one - and the capture writes
+    // the file, so a missing backup is NOT tolerated on this side.)
+    bOverrideExport = (pszOverride != NULL && *pszOverride != L'\0');
+    GetSystemTimeAsFileTime(&ftCaptureStart);
+
     hr = RunConfigScript(pszJsonPath, pszOverride, CONFIG_HOOK_EXPORT_RESOURCE_ID,
         FALSE,
-        (pszOverride == NULL || *pszOverride == L'\0'),
+        !bOverrideExport,
         TRUE,
         L".capture.log");
     // A capture failure is returned to the engine; the authored Return
@@ -1180,20 +1634,66 @@ UINT __stdcall ConfigHookCapture(
     // arm rows - see RunRestorePolicy for what consumes what).  A
     // capture that failed never reaches this point, so under the
     // ignore policy the pre-existing - possibly stale - backup is
-    // never consumed by the upgrade path.  The built-in export cannot
-    // reach the else branch (it either writes the file or exits
-    // nonzero); an override script that exits 0 without writing -Path
-    // can, and lands there loudly with its result honored but its
-    // backup unauthorized.
+    // never consumed by the upgrade path.
+    //
+    // "Verifiably produced" has TWO parts, and each is enforced where it
+    // can actually fire:
+    //   - The built-in export either writes the canonical -Path file or
+    //     exits nonzero (its staged publication always lands inside this
+    //     run's execution window) - its OWN fresh write is the evidence,
+    //     and the existence check below is the whole gate it needs.
+    //   - An OVERRIDE script that exits 0 without writing -Path - a
+    //     contract violation the built-in cannot produce - used to arm
+    //     a stale pre-existing backup exclusively by existing.  The
+    //     freshness gate below requires run-produced evidence: the
+    //     file's last-write time must fall inside this capture's
+    //     execution window (at or after the capture start captured
+    //     above, with the coarse-filesystem slack).  A stale file fails
+    //     the gate, is NOT armed, and fails the capture so the check
+    //     policy can stop the removal - exactly like the no-file case,
+    //     because in both worlds the export produced no backup this
+    //     run; under the ignore policy the upgrade then continues with
+    //     the restore unarmed and the stale file left alone (explicit
+    //     VIO_CONFIG_HOOK_CONSUME remains the operator's own path).
     if (ConfigHookFileExists(pszJsonPath))
     {
+        if (bOverrideExport)
+        {
+            WIN32_FILE_ATTRIBUTE_DATA fad = {};
+            if (!GetFileAttributesExW(pszJsonPath, GetFileExInfoStandard, &fad))
+            {
+                LogReport(E_FAIL, L"the backup file '%s' exists but its write time could not be read (error %u) - it cannot be proven to be this run's product, the restore is NOT armed and the capture is failed", pszJsonPath, GetLastError());
+                ExitFunction1(hr = E_FAIL);
+            }
+            ULARGE_INTEGER ulWrite = {};
+            ULARGE_INTEGER ulStart = {};
+            ulWrite.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+            ulWrite.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+            ulStart.LowPart = ftCaptureStart.dwLowDateTime;
+            ulStart.HighPart = ftCaptureStart.dwHighDateTime;
+            if ((ULONGLONG)(ulWrite.QuadPart + CONFIG_HOOK_FRESHNESS_SLACK_100NS) < (ULONGLONG)ulStart.QuadPart)
+            {
+                LogReport(E_FAIL, L"the override capture exited 0, and a backup file exists at '%s', but its write time predates this capture - it was NOT produced by this run and is not armed. An export override that exits 0 must have written the -Path backup by then (properties.wxs); a stale pre-existing backup is never consumed by this session's restore", pszJsonPath);
+                ExitFunction1(hr = E_FAIL);
+            }
+            LogReport(S_OK, L"the backup at '%s' was written by this capture run (its write time falls inside this run's execution window) and is eligible to arm the restore", pszJsonPath);
+        }
         hr = WcaSetProperty(L"VIO_CONFIG_HOOK_ARMED", L"1");
         ExitOnFailure(hr, "failed to set the VIO_CONFIG_HOOK_ARMED property");
         LogReport(S_OK, L"the captured backup at '%s' arms this hop's configuration restore", pszJsonPath);
     }
     else
     {
+        // The export exited 0 without producing the backup: a failed
+        // capture, not a benign variant.  The authored Return policy
+        // decides the consequence (the check default stops the upgrade
+        // before anything is removed; ignore continues with the restore
+        // unarmed), and a valid empty 'Adapters' document - the
+        // -AllowEmpty capture of a NIC-less machine - stays a success:
+        // it exists at -Path and arms the restore like any other
+        // capture product.
         LogReport(E_FAIL, L"the capture script exited 0 but no backup file exists at '%s' - this session's restore is NOT armed, nothing from this location can be consumed", pszJsonPath);
+        ExitFunction1(hr = E_FAIL);
     }
 
 LExit:
@@ -1296,8 +1796,11 @@ UINT __stdcall ConfigHookRollbackRestore(
     // more; second passes are harmless to the check-then-set script, and
     // the interrupted-install validation's log readout is the evidence
     // of what the deeper playback reaches.
-    // The .restore.log transcript is SHARED with the restore and the
-    // late twin passes - see RunConfigScript for the overwrite caveat.
+    // The .restore.log transcript name is shared by the restore and the
+    // twin passes, but each invocation writes its own file: a pass that
+    // finds the primary name still held by a surviving earlier-pass
+    // worker rotates to a '<primary>.N' name instead of failing - see
+    // RunConfigScript for the rotation.
     HRESULT hr = S_OK;
     UINT er = ERROR_SUCCESS;
     LPWSTR pszCustomActionData = NULL;
