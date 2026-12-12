@@ -690,37 +690,47 @@ foreach ($adapter in $adapters) {
     Write-Host ("  found: {0}  '{1}'  ({2})" -f $adapter.MacAddress, $adapter.Name, $adapter.InterfaceDescription)
 }
 
-# The route facts of this capture come from ONE point in time: the
-# active-route table first (Get-ActiveRouteSnapshot - the base of every
-# per-adapter default-route and manual-route read), then the
-# persistent-store keys (the store classification source).  The
-# document is a point-in-time capture by design: active-table rows are
-# frozen as they were read, and post-snapshot active churn (a lease
-# renewal, an APIPA transition on a DHCP interface, a route the stack
-# re-learns) cannot corrupt it - the captured rows describe the
-# machine as it stood at the read, and the restore tolerates
+# The route facts of this capture come from ONE point in time, taken
+# in a deliberate ORDER: the persistent-store keys FIRST (the store
+# classification source), then the active-route table
+# (Get-ActiveRouteSnapshot - the base of every per-adapter
+# default-route and manual-route read).  The document is a
+# point-in-time capture by design: active-table rows are frozen as
+# they were read, and post-snapshot active churn (a lease renewal, an
+# APIPA transition on a DHCP interface, a route the stack re-learns)
+# cannot corrupt it - the captured rows describe the machine as it
+# stood at the read, and the restore tolerates
 # state-that-changed-since by construction.  What CAN corrupt the
-# document is a PERSISTENT-store change between the persistent
-# snapshot and the live reads: a route that went persistent inside
-# that window would be captured from the live view but classified by
-# the stale keys - written 'Active', restored active-only, silently
-# gone after the target's next reboot.  The PERSISTENT stability
-# re-read after the per-adapter loop closes exactly that window and
-# fails the export loudly on any drift.  (An earlier round re-read
-# the active table too and deterministically failed real field-hop
+# document is a PERSISTENT-store change INSIDE the read sequence: a
+# route that went persistent between the two snapshots would be
+# captured from the live view and classified by keys that do not know
+# it - written 'Active', restored active-only, silently gone after
+# the target's next reboot.  Reading the keys FIRST makes the
+# PERSISTENT stability re-read after the per-adapter loop bound that
+# window completely: every moment between the key snapshot and the
+# re-read is inside the checked interval, so a route that changed
+# store class anywhere in the sequence - before its active read or
+# after - either fails the export loudly (the key sets differ) or
+# never changes a classification the document already recorded.
+# (Reading the keys SECOND - the order an earlier round used - left
+# one gap: a route going persistent between the active snapshot and
+# the key read classified as 'Persistent' against an active-era read
+# with the drift check none the wiser, pinning on restore a route the
+# source machine had not persisted.)  (An earlier round re-read the
+# active table too and deterministically failed real field-hop
 # upgrades whenever a DHCP interface settled its lease mid-capture -
 # proven live on the adversarial lane: three APIPA 'Local' routes
 # appearing on one interface inside the window - an over-broad guard,
 # removed.)
-# Only taken when there is something to classify: on an -AllowEmpty
-# empty capture the reads are useless, and a machine whose NetTCPIP
-# view is unhealthy must not fail the empty capture path it exists to
-# protect.
+# Both reads are taken only when there is something to classify: on
+# an -AllowEmpty empty capture they are useless, and a machine whose
+# NetTCPIP view is unhealthy must not fail the empty capture path it
+# exists to protect.
 if (@($adapters).Count -gt 0) {
-    $activeRoutes = Get-ActiveRouteSnapshot -Context 'route capture'
-    Write-Host ("  active route table: {0} entr(y/ies)" -f @($activeRoutes).Count)
     $persistentKeys = Get-PersistentRouteKeys -Context 'route store classification'
     Write-Host ("  persistent route store: {0} entr(y/ies)" -f $persistentKeys.Count)
+    $activeRoutes = Get-ActiveRouteSnapshot -Context 'route capture'
+    Write-Host ("  active route table: {0} entr(y/ies)" -f @($activeRoutes).Count)
 }
 
 $exported = @()
