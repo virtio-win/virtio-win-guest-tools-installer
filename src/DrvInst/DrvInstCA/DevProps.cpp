@@ -901,16 +901,20 @@ bool DevProps::RecordComponentRegKey(const PCWSTR because)
     // loss, with the verdict context that led to the attempt - and
     // NAMED BY THE STEP THAT FAILED, because the step decides the
     // consequence: nothing written strands THIS pass's package; a
-    // failed replacement restores the previous record leaves the
+    // failed replacement restores the previous record and leaves the
     // previous package locatable while this pass's package strands;
     // an indeterminate key strands BOTH until it is inspected; and a
     // close-only failure strands nothing (the record stands and the
-    // line must not claim otherwise). Every "not written" line
-    // carries the staged package's own names (oem file, store
-    // location) so cleanup can still discover it from the log alone.
+    // line must not claim otherwise).
     // The pass verdicts that reached this point are unchanged either
     // way: the driver update and the package staging report what they
     // achieved, the record reports itself.
+    // Naming discipline: every RECORD-STATUS consequence line carries
+    // the staged package's own names (oem file, store location) so
+    // cleanup can still discover it from the log alone; the one
+    // refusal ahead of them - the unresolved driver store location -
+    // has no store location to name, and reports through its own
+    // error line above instead.
     if (!FindStrongName())
     {
         LogReport(S_OK, L"%ws: the component record for %ws was NOT written (%s): no driver store location could be resolved - a later uninstall that runs without the source INF will not find the package", WFUNCTION, GetComponentName().c_str(), because);
