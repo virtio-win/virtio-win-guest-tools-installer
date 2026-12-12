@@ -9,11 +9,102 @@
         </InstallUISequence>
         <InstallExecuteSequence>
             <AllocateRegistrySpace Condition="NOT Installed" />
-            <Custom Action='CA_RestoreVIOConfig' Before='InstallFinalize' Condition="NOT Installed" />
+            <!-- The hop classifier, sequenced so that everything it
+                 feeds is settled before it runs and nothing it feeds
+                 runs before it. FindRelatedProducts runs first of all
+                 (sequence 25, the MajorUpgrade-authored position) and
+                 sets WIX_UPGRADE_DETECTED when a related product will
+                 be removed; AppSearch follows (50) and reads the
+                 in-place capability marker the product still fully
+                 installed wrote at its own install - the value sits in
+                 the always-installed root feature component, so it
+                 exists whatever feature selection built that product -
+                 and RemoveExistingProducts is far later (right after
+                 InstallInitialize at 1500, per this package's
+                 MajorUpgrade Schedule="afterInstallInitialize"), so
+                 neither the marker nor the related products can have
+                 been removed yet. This immediate CA (immediate: it
+                 runs inside the executing msiexec session, before the
+                 transaction script is built) then folds THREE answers
+                 into
+                 VIO_INPLACE_HOP, which every consumer below reads: the
+                 deferred restore pair
+                 and its rollback twin (the sequence conditions here)
+                 and the immediate ProcessPackages keep-bit decision
+                 (driverInstall.wxs, sequenced after InstallFiles):
+                 AppSearch found the capability marker, FindRelated-
+                 Products found related products to remove, and - the
+                 part a property assignment cannot do - the CA queried
+                 each detected ProductCode for its FE_network_driver
+                 feature state, so the in-place verdict additionally
+                 proves the removed product actually installed the
+                 network stack. Authored in the execute sequence only:
+                 every consumer runs there, and AppSearch/FindRelated-
+                 Products re-run there even after a full-UI pass, so
+                 the verdict is re-derived on the sequence that acts
+                 on it. Its position between AppSearch and Remove-
+                 ExistingProducts keeps it out of the deferred-before-
+                 REP window whose misuse raises MSI error 2613 on real
+                 upgrades - an immediate CA there is legal, and this
+                 one sits far from it in any case. -->
+            <Custom Action='CA_DeriveInPlaceHop' After='AppSearch' Condition="VIO_INPLACE_CAPABLE AND WIX_UPGRADE_DETECTED" />
+            <!-- The restore runs on fresh installs and on upgrades from
+                 OLD, device-churning products - their uninstall saved the
+                 live configuration to viocfg.cfg, and re-applying it is
+                 the long-standing zero-touch behavior that must not
+                 regress - but NOT on upgrades from in-place-capable
+                 products: those keep the devices (nothing to restore) and
+                 skip the save on their way out (no fresh snapshot exists),
+                 and a stale viocfg.cfg left on disk from an earlier
+                 uninstall/reinstall era would otherwise be applied over
+                 the live configuration (the restore leaves the file on
+                 disk after consuming it). The discriminator is
+                 VIO_INPLACE_HOP, set in this (new) session by
+                 CA_DeriveInPlaceHop above when the related product left
+                 the in-place capability marker AND that product's
+                 FE_network_driver feature reports installed - the
+                 product-level registry value a capable build writes on
+                 every install, plus the proof it actually managed the
+                 network stack - so the classification describes what
+                 the removed product actually did, and the version-range
+                 bookkeeping is replaced by the marker search. The
+                 classifier runs immediately after AppSearch (this
+                 sequence, before everything else custom here), so the
+                 property is set well before this condition is
+                 evaluated; on a fresh install -
+                 including a reinstall after a true uninstall, where the
+                 save did run - no related product is found and the restore
+                 is kept. -->
+            <Custom Action='CA_RestoreVIOConfig' Before='InstallFinalize' Condition="NOT Installed AND NOT VIO_INPLACE_HOP" />
             <Custom Action='CA_RestoreVIOConfigProperty' Before='CA_RestoreVIOConfig' />
-            <Custom Action='CA_SaveVIOConfig' After='InstallInitialize' Condition='Installed AND REMOVE="ALL"' />
+            <!-- Skip the uninstall-time configuration save when the removal
+                 is upgrade-driven: Windows Installer sets
+                 UPGRADINGPRODUCTCODE in the old product's uninstall session
+                 during RemoveExistingProducts, and an in-place-capable
+                 product's uninstall keeps the devices - with every
+                 per-connection setting attached to them - so nothing is
+                 lost, nothing needs saving, and a written file would only
+                 hand a later restore a snapshot to mis-apply. This gate is
+                 authored by the product being REMOVED, so each generation
+                 self-selects: field versions predate the gate and save
+                 unconditionally, which is exactly what the new product's
+                 restore expects on a field hop, and true uninstalls
+                 (Add/Remove Programs, msiexec /x) never see
+                 UPGRADINGPRODUCTCODE and save as they always did. -->
+            <Custom Action='CA_SaveVIOConfig' After='InstallInitialize' Condition='Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
             <Custom Action='CA_SaveVIOConfigProperty' Before='CA_SaveVIOConfig' />
-            <Custom Action='CA_RollbackRestoreVIOConfig' After="RemoveFiles" Condition="NOT Installed" />
+            <!-- Same gate for the rollback twin. A failed upgrade from an
+                 in-place-capable product never removed the devices - the
+                 old uninstall kept them, and the rollback of the new
+                 install keeps them too (the KEEP_DEVICES_ON_UPGRADE bit
+                 that ProcessPackages threads into RollbackInstall's data)
+                 while the old product's RollbackUninstall re-binds the old
+                 driver - so there is nothing to restore mid-rollback. A
+                 failed upgrade from an old, churning product keeps the
+                 restore: its uninstall saved the configuration and churned
+                 the devices, and the rollback re-applies the saved
+                 settings exactly as it always did. -->
+            <Custom Action='CA_RollbackRestoreVIOConfig' After="RemoveFiles" Condition="NOT Installed AND NOT VIO_INPLACE_HOP" />
             <Custom Action='CA_RollbackRestoreVIOConfigProperty' Before='CA_RollbackRestoreVIOConfig' />
             <Custom Action='CA_ScheduleReboot' After='InstallFinalize' Condition='REMOVE&lt;&gt;"ALL" AND REINSTALL&lt;&gt;"" AND REINSTALLMODE&lt;&gt;""' />
         </InstallExecuteSequence>

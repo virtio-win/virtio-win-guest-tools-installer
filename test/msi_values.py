@@ -174,17 +174,77 @@ def get_expected_allusers_property():
     )
 
 def get_expected_RegLocator():
+    # The in-place capability marker lookup pins Key, Name, and Root 2
+    # (HKLM) here. Its Type column is pinned POSITIONALLY by the
+    # dedicated exact-row test in test.py, not by membership here: this
+    # tree family compiles WiX Type="raw" registry searches to
+    # RegLocator Type 18 on x64 and Type 2 on x86 - systematic, per the
+    # pre-respin rounds 27/28 x86 dumps (every legacy raw search = 2) -
+    # and on x86 Type aliases Root's value, so the non-positional
+    # membership assert of this table cannot tell the two columns
+    # apart. The exact-row test catches every single-column drift,
+    # either arch, either direction.
     expected_values_x64 = {
         'ProductNameSearch': [r'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'ProductName'],
         'CurrentBuildNumberSearch': [r'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'CurrentBuildNumber'],
+        'InPlaceCapableSearch': [r'SOFTWARE\RedHat\Virtio-Win', 'InPlaceCapable', '2'],
         'wgt_uninstall_path': [r'SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{042CD13C-735D-4140-B146-D3F8263D7E4C}', 'UninstallString']
     }
     expected_values_x86 = {
         'ProductNameSearch':[r'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'ProductName'],
+        'InPlaceCapableSearch': [r'SOFTWARE\RedHat\Virtio-Win', 'InPlaceCapable', '2'],
         'wgt_uninstall_path':[r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{042CD13C-735D-4140-B146-D3F8263D7E4C}', 'UninstallString'],
     }
     return (
         ("Signature", "Key", "Name"),
+        {
+            'x86': expected_values_x86,
+            'x64': expected_values_x64
+        }
+    )
+
+
+def get_expected_capability_marker_registry():
+    """
+    The RHEL-317640 in-place capability marker: the registry write that
+    replaces the version-ranged Upgrade-table row. The exact value name
+    and key are the wire format the NEXT product's AppSearch depends on -
+    a rename here would silently re-classify every upgrade from this
+    build as a device-churning field hop, so it is pinned. The integer
+    MSI encoding ('#1') is also pinned: the search only keys on the
+    value's existence, but a wrong type would change what Type="raw"
+    resolves. Do not embed ProductVersion or any per-stream token in the
+    key - both must stay identical in every build that writes it.
+    The component name pins the always-installed placement: the
+    CMPG_core_product component (features.wxs), NOT a NetKVM feature
+    component - capability is a product-level declaration.
+    """
+    marker_row = ['SOFTWARE\\RedHat\\Virtio-Win', 'InPlaceCapable', '#1',
+                  'CMP_inplace_capability', '2']
+    return (
+        ("Registry", "Root", "Key", "Name", "Value", "Component_"),
+        {
+            'x86': {'Registry_InPlaceCapable': marker_row},
+            'x64': {'Registry_InPlaceCapable': marker_row}
+        }
+    )
+
+
+def get_expected_inplace_hop_custom_action():
+    """
+    The immediate DLL action that derives the hop verdict from the
+    marker search AND the related products' feature states
+    (CA_DeriveInPlaceHop in properties.wxs, entry point
+    DeriveInPlaceHop in CustomAction.cpp): Type 1 (in-script DLL
+    call), Source the ConfManagementDll binary, Target the export
+    name. The condition itself lives in the InstallExecuteSequence
+    table and is pinned by test_inplace_hop_sequence_row; the death
+    of the type-51 assignment is pinned by the same test.py test.
+    """
+    expected_values_x64 = {'CA_DeriveInPlaceHop': ['1', 'ConfManagementDll', 'DeriveInPlaceHop']}
+    expected_values_x86 = {'CA_DeriveInPlaceHop': ['1', 'ConfManagementDll', 'DeriveInPlaceHop']}
+    return (
+        ("Action", "Type", "Source", "Target"),
         {
             'x86': expected_values_x86,
             'x64': expected_values_x64

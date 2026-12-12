@@ -76,6 +76,66 @@
         <Binary Id="ConfManagementDll" SourceFile="../Libraries/x86/DrvInstCA.dll" />
 <?endif ?>
         <Property Id="VIOCONFFILENAME" Value="viocfg.cfg" />
+        <!-- AppSearch resolves this from the in-place capability marker
+             the related product left under HKLM (written by the
+             CMP_inplace_capability component in the mandatory root
+             feature, features.wxs - a product-level declaration,
+             written by every install whatever features are selected):
+             the value exists exactly when a capable product was
+             installed, so its presence means the product being removed
+             knows how to keep the devices on an upgrade-driven removal.
+             It does NOT mean the removed product installed a network
+             stack - the derivation custom action below establishes
+             that half from the old product's feature states.
+             Type="raw" puts the registry
+             value into the property; only the VALUE'S EXISTENCE is
+             meaningful (the CA below keys on "not empty"), never its
+             content. No Bitness attribute: the marker is written and
+             read by builds of the same platform (an upgrade chain never
+             crosses x64/x86 - each arch is its own UpgradeCode family),
+             so both sides see the same registry view - native, the
+             package default. Unlike wgt_uninstall_path above, which
+             reads a key written by a foreign-arch-era product and must
+             force its view, pinning one here would break exactly the
+             same-arch write/read pairing the marker depends on. -->
+        <Property Id="VIO_INPLACE_CAPABLE" Secure="yes">
+            <RegistrySearch Id="InPlaceCapableSearch"
+                Root="HKLM"
+                Key="SOFTWARE\RedHat\Virtio-Win"
+                Name="InPlaceCapable"
+                Type="raw" />
+        </Property>
+        <!-- Set, during an upgrade, from the marker search above plus
+             the related products' feature states: VIO_INPLACE_HOP is
+             the one property the rest of the package consumes (the
+             sequence conditions of the restore pair and
+             the rollback twin below, and the immediate ProcessPackages
+             keep-bit decision). It is SET - not merely defaulted - only
+             when ALL hold: the removed product left the marker
+             (VIO_INPLACE_CAPABLE, AppSearch at sequence 50), a related
+             product is being removed at all (WIX_UPGRADE_DETECTED, set
+             by FindRelatedProducts from the MajorUpgrade row at
+             sequence 25, before AppSearch), and at least one ProductCode
+             in that list reports the network driver feature installed -
+             MsiQueryFeatureState must answer LOCAL or SOURCE - so the
+             product being removed actually managed the driver whose
+             devices it kept. The immediate custom action runs right
+             after AppSearch (installSequence.wxs) while the old product
+             - and with it both the marker and its feature states - is
+             still fully installed (RemoveExistingProducts removes it
+             much later, at 1501), so neither input races the removal.
+             A DLL-backed action rather than a type-51 row: the verdict
+             needs Win32 API access a property assignment cannot give. -->
+        <CustomAction
+            Id="CA_DeriveInPlaceHop"
+            BinaryRef="ConfManagementDll"
+            DllEntry="DeriveInPlaceHop"
+            Execute="immediate" />
+        <!-- Read by the sequence conditions of the restore pair below
+             and by the immediate ProcessPackages. Secure: both marker
+             properties survive the UI-sequence to execute-sequence
+             handoff if a full-UI install evaluates them early. -->
+        <Property Id="VIO_INPLACE_HOP" Secure="yes" />
         <CustomAction
             Id="CA_RestoreVIOConfig"
             BinaryRef="ConfManagementDll"

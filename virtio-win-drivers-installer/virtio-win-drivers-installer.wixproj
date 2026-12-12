@@ -13,6 +13,17 @@
   <PropertyGroup>
     <InstallerVersion Condition=" '$(InstallerVersion)' == '' ">0.1.0</InstallerVersion>
     <VirtioWinDriversPath Condition=" '$(VirtioWinDriversPath)' == '' ">C:\virtio-win-drivers</VirtioWinDriversPath>
+    <!--
+      The in-place hop classification needs no version parameter: the
+      related product either left the InPlaceCapable registry marker
+      (features.wxs, resolved by AppSearch into
+      VIO_INPLACE_CAPABLE and folded into VIO_INPLACE_HOP by the
+      CA_DeriveInPlaceHop custom action together with an
+      MsiQueryFeatureState check of the related product's network
+      feature) or it did not - every capable build writes the marker
+      through its always-installed root feature, so no threshold has to
+      be tracked against anyone's versioning schema.
+    -->
     <DefineConstants>Version=$(InstallerVersion);virtio_path=$(VirtioWinDriversPath)</DefineConstants>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x64' ">
