@@ -10,7 +10,7 @@ HRESULT WINAPI QgaBAFunctionsProc(BA_FUNCTIONS_MESSAGE, const LPVOID, LPVOID, LP
 
 int main()
 {
-    const LPCWSTR packages[] = {L"qemu_ga_x64.msi", L"qemu_ga_x86.msi",
+    const LPCWSTR packages[] = {L"qemu_ga_x64.msi", L"qemu_ga_x86.msi", L"qemu_ga_arm64.msi",
         L"virtio_win_gt_x64.msi", L"spice_vdagent_x64.msi", L"qemu-ga-x64.msi", nullptr};
     const BOOTSTRAPPER_ACTION_STATE actions[] = {BOOTSTRAPPER_ACTION_STATE_INSTALL,
         BOOTSTRAPPER_ACTION_STATE_MINOR_UPGRADE, BOOTSTRAPPER_ACTION_STATE_REPAIR,
@@ -34,7 +34,7 @@ int main()
         results.uiLevel = INSTALLUILEVEL_FULL;
         results.fDisableExternalUiHandler = TRUE;
         auto expected = results;
-        if (package < 2 && execute && !cancel && action == BOOTSTRAPPER_ACTION_STATE_INSTALL)
+        if (package < 3 && execute && !cancel && action == BOOTSTRAPPER_ACTION_STATE_INSTALL)
         {
             expected.fileVersioning = BOOTSTRAPPER_MSI_FILE_VERSIONING_ALL;
         }

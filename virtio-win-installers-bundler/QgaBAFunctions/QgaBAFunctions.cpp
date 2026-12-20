@@ -28,7 +28,8 @@ HRESULT WINAPI QgaBAFunctionsProc(
     auto* decision = static_cast<BA_ONPLANMSIPACKAGE_RESULTS*>(results);
     const bool isQga = plan->wzPackageId &&
         (0 == lstrcmpW(plan->wzPackageId, L"qemu_ga_x64.msi") ||
-         0 == lstrcmpW(plan->wzPackageId, L"qemu_ga_x86.msi"));
+         0 == lstrcmpW(plan->wzPackageId, L"qemu_ga_x86.msi") ||
+         0 == lstrcmpW(plan->wzPackageId, L"qemu_ga_arm64.msi"));
 
     // Major upgrades of QGA are planned as INSTALL. Never force files during
     // rollback, repair, modify, uninstall, or a cancelled plan.

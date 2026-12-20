@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Win32', 'x64')][string]$Platform = 'Win32',
+    [ValidateSet('Win32', 'x64', 'ARM64')][string]$Platform = 'Win32',
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release'
 )
 $ErrorActionPreference = 'Stop'
