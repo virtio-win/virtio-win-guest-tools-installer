@@ -56,6 +56,7 @@
   <ItemGroup>
     <ProjectReference Include="QgaBAFunctions\QgaBAFunctions.vcxproj">
       <SetPlatform>Platform=$(QgaBAFunctionsPlatform)</SetPlatform>
+      <AdditionalProperties>QgaBAFunctionsBundlePlatform=$(Platform)</AdditionalProperties>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
     </ProjectReference>
   </ItemGroup>
