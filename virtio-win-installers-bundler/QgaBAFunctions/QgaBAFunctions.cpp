@@ -5,11 +5,6 @@
 #include <BootstrapperApplicationTypes.h>
 #include <BAFunctions.h>
 
-namespace
-{
-    IBootstrapperEngine* engine = nullptr;
-}
-
 // All other messages and package actions retain WixStdBA's decisions.
 HRESULT WINAPI QgaBAFunctionsProc(
     BA_FUNCTIONS_MESSAGE message, const LPVOID args,
@@ -17,7 +12,8 @@ HRESULT WINAPI QgaBAFunctionsProc(
 {
     if (message != BA_FUNCTIONS_MESSAGE_ONPLANMSIPACKAGE)
     {
-        return E_NOTIMPL;
+        // Notifications outside this policy must not report errors to WixStdBA.
+        return S_OK;
     }
     if (!args || !results)
     {
@@ -60,24 +56,14 @@ extern "C" HRESULT WINAPI BAFunctionsCreate(
     {
         return E_INVALIDARG;
     }
-    if (engine)
-    {
-        return E_UNEXPECTED;
-    }
-
-    engine = args->pEngine;
-    engine->AddRef();
     results->pfnBAFunctionsProc = QgaBAFunctionsProc;
-    results->pvBAFunctionsProcContext = engine;
+    // Borrow the engine from WixStdBA, which owns it throughout these callbacks.
+    results->pvBAFunctionsProcContext = args->pEngine;
     return S_OK;
 }
 
 extern "C" void WINAPI BAFunctionsDestroy(
     const BA_FUNCTIONS_DESTROY_ARGS*, BA_FUNCTIONS_DESTROY_RESULTS*)
 {
-    if (engine)
-    {
-        engine->Release();
-        engine = nullptr;
-    }
+    // No owned resources: the engine context belongs to WixStdBA.
 }
