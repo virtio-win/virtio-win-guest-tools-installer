@@ -22,7 +22,7 @@ Before buidling the installer you must have the virtio-win drivers localy on the
 |-Balloon['2k16', '2k19', '2k22', '2k25', 'w10', 'w11']
 |-NetKVM['2k16', '2k19', '2k22', '2k25', 'w10', 'w11']
 |-pvpanic['2k16', '2k19', '2k22', '2k25', 'w10', 'w11']
-|-fwcfg['2k16', '2k19', '2k22', '2k25', 'w10', 'w11]
+|-fwcfg['2k16', '2k19', '2k22', '2k25', 'w10', 'w11']
 |-qemupciserial['2k16', '2k19', '2k22', '2k25', 'w10', 'w11']
 |-vioinput['2k16', '2k19', '2k22', '2k25', 'w10', 'w11']
 |-viorng['2k16', '2k19', '2k22', '2k25', 'w10', 'w11']
@@ -39,7 +39,7 @@ You can get it by:
 
 - Run make-driver-dir.py from [virtio-win-pkg-scripts github repo](https://github.com/crobinso/virtio-win-pkg-scripts).
 
-### Building with Mock Runner:
+### Building with Mock Runner (WiX 3):
 
 1. Follow the instructions on [oVirt CI mock runner docs](https://ovirt-infra-docs.readthedocs.io/en/latest/CI/Using_mock_runner/index.html) for setting up and installing mock runner.
 
@@ -57,7 +57,7 @@ You can get it by:
 
 4. The build artifacts which are 2 msis (x64, x86) and one .exe file will be on the exported artifacts directory, which was created during the build process.
 
-### Building with make:
+### Building with make (WiX 3):
 
 1. Make sure all the packages on automation/build-artifacts.packages are installed on the machine, relevant repos can be found on automation/build-artifacts.repos.
 
@@ -78,12 +78,18 @@ You can get it by:
 
 #### Prerequisites:
 
-1. [Visual Studio 2022](https://visualstudio.microsoft.com/)
-2. [WiX Toolset v3.11](https://github.com/wixtoolset/wix3/releases)
-3. [WiX Toolset Visual Studio 2022 Extension](https://marketplace.visualstudio.com/items?itemName=WixToolset.WixToolsetVisualStudio2022Extension)
+1. [Visual Studio 2022](https://visualstudio.microsoft.com/) 17.14 or later with the **Desktop development with C++** workload (including the MSVC x86/x64 build tools and a Windows SDK) and the **.NET desktop development** workload required by HeatWave.
+2. [WiX Toolset 6](https://github.com/wixtoolset/wix/releases/tag/v6.0.2). The current projects reference `WixToolset.Sdk/6.0.2` and restore the required WiX packages through NuGet. The legacy Mock Runner and make workflows above still require WiX 3; WiX 3 does not replace WiX 6 for the current projects.
+3. [HeatWave for Visual Studio](https://marketplace.visualstudio.com/items?itemName=FireGiant.FireGiantHeatWaveDev17), which enables the IDE to load the WiX projects. Close Visual Studio, install the downloaded `.vsix`, then reopen Visual Studio. If a project remains unloaded, right-click it in Solution Explorer and select **Reload Project**.
 4. Virtio-win drivers (extracted from the virtio-win ISO)
 
 #### Building from Visual Studio:
+
+Ensure NuGet dependencies are restored before building. Enable **Allow NuGet to download missing packages** and **Automatically check for missing packages during build in Visual Studio** under **Tools > Options > NuGet Package Manager > General**. If the restore command is unavailable and packages are missing, run this from the repository root in **Tools > Command Line > Developer PowerShell**:
+
+```powershell
+msbuild VirtioWinInstaller.sln -t:Restore -p:Configuration=Release -p:Platform=x86
+```
 
 1. Open `VirtioWinInstaller.sln` in Visual Studio 2022.
 
