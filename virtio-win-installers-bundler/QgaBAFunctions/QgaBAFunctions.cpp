@@ -17,7 +17,8 @@ HRESULT WINAPI QgaBAFunctionsProc(
 {
     if (message != BA_FUNCTIONS_MESSAGE_ONPLANMSIPACKAGE)
     {
-        return E_NOTIMPL;
+        // Notifications outside this policy must not report errors to WixStdBA.
+        return S_OK;
     }
     if (!args || !results)
     {

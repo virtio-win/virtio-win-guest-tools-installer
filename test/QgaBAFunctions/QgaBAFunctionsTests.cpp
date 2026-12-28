@@ -47,18 +47,30 @@ int main()
         }
         ++cases;
     }
+    BA_FUNCTIONS_ONTHEMELOADED_ARGS themeArgs = {};
+    themeArgs.cbSize = sizeof(themeArgs);
+    BA_FUNCTIONS_ONTHEMELOADED_RESULTS themeResults = {};
+    themeResults.cbSize = sizeof(themeResults);
+    const auto expectedThemeResults = themeResults;
+    if (S_OK != QgaBAFunctionsProc(BA_FUNCTIONS_MESSAGE_ONTHEMELOADED,
+        &themeArgs, &themeResults, nullptr) ||
+        0 != std::memcmp(&themeResults, &expectedThemeResults, sizeof(themeResults)))
+    {
+        std::fprintf(stderr, "FAIL theme-loaded notification must succeed without changing results\n");
+        return 1;
+    }
     BA_ONPLANMSIPACKAGE_ARGS args = {};
     BA_ONPLANMSIPACKAGE_RESULTS results = {};
     if (E_INVALIDARG != QgaBAFunctionsProc(BA_FUNCTIONS_MESSAGE_ONPLANMSIPACKAGE,
         nullptr, &results, nullptr) ||
         E_INVALIDARG != QgaBAFunctionsProc(BA_FUNCTIONS_MESSAGE_ONPLANMSIPACKAGE,
         &args, nullptr, nullptr) ||
-        E_NOTIMPL != QgaBAFunctionsProc(BA_FUNCTIONS_MESSAGE_ONPLANBEGIN,
+        S_OK != QgaBAFunctionsProc(BA_FUNCTIONS_MESSAGE_ONPLANBEGIN,
         nullptr, nullptr, nullptr))
     {
         std::fprintf(stderr, "FAIL invalid/unhandled message contract\n");
         return 1;
     }
-    std::printf("PASS: %u package/action/rollback/cancellation cases and 3 message-contract checks\n", cases);
+    std::printf("PASS: %u package/action/rollback/cancellation cases and 4 message-contract checks\n", cases);
     return 0;
 }
